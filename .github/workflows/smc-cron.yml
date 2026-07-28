@@ -1,0 +1,56 @@
+name: SMC Watchlist Alerts
+
+on:
+  schedule:
+    # All times UTC. IST = UTC+5:30
+    - cron: '15 3 * * 1-5'          # 08:45 IST — premarket
+    - cron: '45 3 * * 1-5'          # 09:15 IST — opening
+    - cron: '0,20,40 4-9 * * 1-5'   # 09:30–14:40 IST every 20 min — intraday
+    - cron: '0,15,30 10 * * 1-5'    # 15:00–15:30 IST — close-out
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'premarket | opening | intraday'
+        required: true
+        default: 'intraday'
+      symbol:
+        description: 'Optional: single symbol only'
+        required: false
+
+jobs:
+  run-analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10           # hard cap — prevents runaway billing if something hangs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+
+      - name: Determine mode from schedule
+        id: mode
+        run: |
+          if [ -n "${{ github.event.inputs.mode }}" ]; then
+            echo "mode=${{ github.event.inputs.mode }}" >> "$GITHUB_OUTPUT"
+          else
+            HOUR_MIN_IST=$(TZ='Asia/Kolkata' date +%H:%M)
+            if [[ "$HOUR_MIN_IST" < "09:14" ]]; then echo "mode=premarket" >> "$GITHUB_OUTPUT"
+            elif [[ "$HOUR_MIN_IST" < "09:30" ]]; then echo "mode=opening" >> "$GITHUB_OUTPUT"
+            else echo "mode=intraday" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Run SMC analysis
+        run: node src/analyze.js "${{ steps.mode.outputs.mode }}" "${{ github.event.inputs.symbol }}"
+        env:
+          DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
+          DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_HEALTH_TOPIC: ${{ secrets.NTFY_HEALTH_TOPIC }}

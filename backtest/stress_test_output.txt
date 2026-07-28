@@ -1,0 +1,39 @@
+
+=== 1. MULTI-FOLD WALK-FORWARD (5 contiguous periods) ===
+Fold 1 (10 Aug 2021 -> 01 Aug 2022): n=4 win%=75.0 expectancy=1.947%/trade PF=4.19
+Fold 2 (02 Aug 2022 -> 27 Jul 2023): n=4 win%=75.0 expectancy=1.703%/trade PF=5.06
+Fold 3 (28 Jul 2023 -> 23 Jul 2024): n=4 win%=50.0 expectancy=1.168%/trade PF=3.50
+Fold 4 (24 Jul 2024 -> 15 Jul 2025): n=7 win%=71.4 expectancy=1.240%/trade PF=3.34
+Fold 5 (16 Jul 2025 -> 14 Jul 2026): n=11 win%=54.5 expectancy=0.011%/trade PF=1.02
+
+=== 2. PERMUTATION TEST (is this distinguishable from random entries?) ===
+Real strategy: n=33, expectancy=0.874%/trade
+Null (random-entry) distribution: mean=-0.009%/trade over 300 runs
+Real strategy beats 99.3% of random-entry runs with the same trade count.
+-> Meaningfully better than random (top decile).
+
+=== 3. COST SENSITIVITY (index-level 10bps vs realistic option-level costs) ===
+costBps=0 (0.00% round-trip): n=33 expectancy=0.974%/trade PF=2.64 totalReturn=32.1%
+costBps=10 (0.10% round-trip): n=33 expectancy=0.874%/trade PF=2.38 totalReturn=28.8%
+costBps=25 (0.25% round-trip): n=33 expectancy=0.724%/trade PF=2.05 totalReturn=23.9%
+costBps=50 (0.50% round-trip): n=33 expectancy=0.474%/trade PF=1.59 totalReturn=15.6%
+costBps=100 (1.00% round-trip): n=33 expectancy=-0.026%/trade PF=0.98 totalReturn=-0.9%
+Note: option bid-ask spread + brokerage can easily exceed 50-100bps round-trip on index options, vs the 10bps used in the main comparison — this checks whether the edge survives that.
+
+=== 4. PARAMETER ROBUSTNESS (nearby settings, not just the exact winning combo) ===
+EMA8/21 swing1 tol0.1%: n=65 win%=47.7 expectancy=0.207%/trade PF=1.23
+EMA8/21 swing2 tol0.15%: n=25 win%=60.0 expectancy=0.799%/trade PF=2.23
+EMA8/21 swing2 tol0.25%: n=37 win%=48.6 expectancy=0.459%/trade PF=1.61
+EMA8/21 swing3 tol0.25%: n=19 win%=42.1 expectancy=0.484%/trade PF=1.67
+EMA10/30 swing1 tol0.1%: n=75 win%=49.3 expectancy=0.268%/trade PF=1.33
+EMA10/30 swing2 tol0.15%: n=33 win%=60.6 expectancy=0.874%/trade PF=2.38
+EMA10/30 swing2 tol0.25%: n=43 win%=51.2 expectancy=0.465%/trade PF=1.65
+EMA10/30 swing3 tol0.25%: n=24 win%=54.2 expectancy=0.678%/trade PF=2.03
+EMA12/26 swing1 tol0.1%: n=74 win%=48.6 expectancy=0.235%/trade PF=1.29
+EMA12/26 swing2 tol0.15%: n=33 win%=60.6 expectancy=0.874%/trade PF=2.38
+EMA12/26 swing2 tol0.25%: n=43 win%=51.2 expectancy=0.465%/trade PF=1.65
+EMA12/26 swing3 tol0.25%: n=24 win%=54.2 expectancy=0.678%/trade PF=2.03
+EMA15/40 swing1 tol0.1%: n=81 win%=51.9 expectancy=0.332%/trade PF=1.45
+EMA15/40 swing2 tol0.15%: n=35 win%=68.6 expectancy=1.291%/trade PF=4.52
+EMA15/40 swing2 tol0.25%: n=43 win%=58.1 expectancy=0.826%/trade PF=2.68
+EMA15/40 swing3 tol0.25%: n=26 win%=61.5 expectancy=1.041%/trade PF=3.07

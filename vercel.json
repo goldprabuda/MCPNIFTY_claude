@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "name": "smc-watchlist-bot",
+  "functions": {
+    "api/telegram-webhook.js": { "maxDuration": 30 },
+    "api/health.js": { "maxDuration": 10 }
+  },
+  "routes": [
+    { "src": "/api/(.*)", "dest": "/api/$1" },
+    { "src": "/(.*)", "dest": "/api/health" }
+  ],
+  "env": {
+    "NODE_ENV": "production"
+  }
+}

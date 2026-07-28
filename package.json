@@ -1,0 +1,18 @@
+{
+  "name": "smc-watchlist-bot",
+  "version": "1.0.0",
+  "description": "Generic multi-scrip SMC structure alert bot: Dhan + Claude + Telegram + ntfy, orchestrated via GitHub Actions cron and controlled via Telegram commands.",
+  "main": "src/analyze.js",
+  "scripts": {
+    "analyze:premarket": "node src/analyze.js premarket",
+    "analyze:opening": "node src/analyze.js opening",
+    "analyze:intraday": "node src/analyze.js intraday"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.110.7",
+    "dotenv": "^16.6.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
