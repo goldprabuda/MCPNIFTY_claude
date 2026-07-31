@@ -3,19 +3,6 @@
  * Run via: node src/analyze.js <mode> [symbol]
  *   mode:   premarket | opening | intraday
  *   symbol: optional, analyze one scrip only
- *
- * Flow:
- *   1. Market guard (skip non-trading days / NSE holidays)
- *   2. Circuit breaker (skip if daily loss limit or max open trades hit)
- *   3. Load active watchlist from Supabase
- *   4. For each scrip (with 3s inter-scrip delay to stay inside Dhan rate limits):
- *      a. Fetch daily + intraday candles from Dhan
- *      b. Run SMC engine (swings, OB, FVG, EQH/EQL, BOS/CHoCH)
- *      c. Detect primary signal (EQH/EQL sweep-reversal + EMA trend filter)
- *      d. Run 8-point trade checklist
- *      e. Generate Claude narrative
- *   5. Apply correlation filter across all fired signals
- *   6. Send: trade alert (primary signal, promoted) | structure digest (premarket) | silence (intraday no-signal)
  */
 
 require('dotenv').config();
@@ -32,8 +19,8 @@ const { isTradingDay, checkCircuitBreaker } = require('./marketGuard');
 const { applyCorrelationFilter } = require('./correlationGuard');
 const { rsi, vwap, volumeTrend } = require('./indicators');
 
-// Delay between scrips — keeps us well inside Dhan's per-user rate limit.
-// 7 scrips × 3s = 21s overhead per run, well inside the 10-min job timeout.
+// Delay between scrips to stay inside Dhan rate limits.
+// 7 scrips x 3s = 21s overhead, well inside the 10-min job timeout.
 const INTER_SCRIP_DELAY_MS = 3000;
 
 // ---------------------------------------------------------------------------
@@ -55,7 +42,6 @@ function daysAgoISO(n) {
 // ---------------------------------------------------------------------------
 
 async function fetchCandles(scrip, mode) {
-  // Daily candles — always fetched, used for macro structure and the primary signal
   const daily = await getDailyHistorical({
     securityId: scrip.security_id,
     exchangeSegment: scrip.exchange_segment,
@@ -98,18 +84,14 @@ async function fetchCandles(scrip, mode) {
 async function analyzeOne(scrip, mode) {
   const { daily, intraday, htf1h } = await fetchCandles(scrip, mode);
 
-  // Use intraday candles for opening/intraday SMC reads; daily for premarket
   const candles = mode === 'premarket' ? daily : intraday;
   const eqTol = Number(scrip.eq_tolerance_pct) || 0.15;
 
-  // SMC structure on the active timeframe
   const structure = analyzeSMC(candles, { eqTolerancePct: eqTol });
 
-  // Macro premium/discount always derived from daily range
   const macroSwings = findSwings(daily, 2, 2);
   structure.macroPremiumDiscount = findPremiumDiscount(macroSwings, structure.currentPrice);
 
-  // HTF trends for the checklist's htfAlignment gate
   const htfTrends = [];
   if (htf1h && htf1h.length > 5) {
     try {
@@ -120,18 +102,13 @@ async function analyzeOne(scrip, mode) {
   const dailyStructure = analyzeSMC(daily, { eqTolerancePct: eqTol });
   htfTrends.push({ timeframe: 'daily', trend: dailyStructure.trend });
 
-  // Primary signal — ALWAYS derived from daily candles only.
-  // The backtest was on daily closes with next-day-open entries;
-  // applying this to intraday bars would be a different, unvalidated signal.
+  // Primary signal always from daily candles only
   const primarySignal = detectPrimarySignal(daily, dailyStructure);
   structure.primarySignal = primarySignal;
 
-  // Close out any open logged trades against today's latest candle
   checkOpenTrades(scrip.symbol, daily[daily.length - 1])
-    .catch((err) => console.warn(`[${scrip.symbol}] checkOpenTrades failed:`, err.message));
+    .catch((err) => console.warn(`[${scrip.symbol}] checkOpenTrades:`, err.message));
 
-  // Log the primary signal only in the premarket run
-  // (the daily close that triggered it doesn't change across the day's later runs)
   if (mode === 'premarket' && primarySignal.fired) {
     logSignal({
       symbol: scrip.symbol,
@@ -140,24 +117,18 @@ async function analyzeOne(scrip, mode) {
       candles: daily,
     })
       .then((row) => {
-        if (row) {
-          console.log(
-            `[${scrip.symbol}] PRIMARY SIGNAL logged: ${primarySignal.direction}` +
-            ` @ ${row.entry_price}, stop ${row.stop_price}, target ${row.target_price}`
-          );
-        }
+        if (row) console.log(`[${scrip.symbol}] signal logged @ ${row.entry_price}`);
       })
-      .catch((err) => console.warn(`[${scrip.symbol}] logSignal failed:`, err.message));
+      .catch((err) => console.warn(`[${scrip.symbol}] logSignal:`, err.message));
   }
 
-  // 8-point trade checklist (opening + intraday only — no live price in premarket)
   let checklist = null;
   if (mode !== 'premarket' && candles && candles.length > 0) {
     const rsiValue = rsi(candles, 14);
     const vwapValue = vwap(candles);
     const volTrend = volumeTrend(candles);
-
     const dir = structure.trend;
+
     const derivedStop =
       dir === 'up' ? structure.orderBlocks?.bullish?.bottom
       : dir === 'down' ? structure.orderBlocks?.bearish?.top
@@ -207,30 +178,32 @@ async function analyzeOne(scrip, mode) {
 }
 
 // ---------------------------------------------------------------------------
-// Main
+// Main — only runs when this file is executed directly (node src/analyze.js)
+// NOT when it is require()'d by another module (e.g. telegram-webhook.js).
+// This guard is critical — without it, require('./analyze') in the webhook
+// immediately triggers a full analysis run and crashes the Vercel function.
 // ---------------------------------------------------------------------------
 
 async function main() {
   const mode = process.argv[2];
-  const onlySymbol = process.argv[3] && process.argv[3].trim() !== '' ? process.argv[3].trim() : null;
+  const onlySymbol =
+    process.argv[3] && process.argv[3].trim() !== '' ? process.argv[3].trim() : null;
 
   if (!['premarket', 'opening', 'intraday'].includes(mode)) {
     console.error('Usage: node src/analyze.js <premarket|opening|intraday> [symbol]');
     process.exit(1);
   }
 
-  // Market guard — skip weekends and NSE holidays
   const marketCheck = isTradingDay(new Date());
   if (!marketCheck.trading) {
-    console.log(`Market guard: not a trading day (${marketCheck.reason}). Skipping run.`);
+    console.log(`Market guard: ${marketCheck.reason}. Skipping.`);
     return;
   }
 
-  // Circuit breaker — skip if too many open trades or daily loss exceeded
   try {
     const cb = await checkCircuitBreaker();
     if (cb.tripped) {
-      const msg = `Circuit breaker tripped: ${cb.reason}`;
+      const msg = `Circuit breaker: ${cb.reason}`;
       console.warn(msg);
       await sendHealthAlert(msg);
       return;
@@ -239,7 +212,6 @@ async function main() {
     console.warn('Circuit breaker check failed (non-fatal):', err.message);
   }
 
-  // Load watchlist
   let watchlist;
   try {
     watchlist = await getActiveWatchlist();
@@ -255,13 +227,12 @@ async function main() {
     : watchlist;
 
   if (!scrips.length) {
-    console.log(onlySymbol ? `Symbol ${onlySymbol} not found in watchlist.` : 'Watchlist is empty.');
+    console.log(onlySymbol ? `${onlySymbol} not in watchlist.` : 'Watchlist empty.');
     return;
   }
 
-  console.log(`[${mode}] Analyzing ${scrips.length} scrip(s): ${scrips.map((s) => s.symbol).join(', ')}`);
+  console.log(`[${mode}] ${scrips.length} scrip(s): ${scrips.map((s) => s.symbol).join(', ')}`);
 
-  // Analyze each scrip with a delay between requests to avoid Dhan rate limits
   const results = [];
   for (let i = 0; i < scrips.length; i++) {
     const scrip = scrips[i];
@@ -272,28 +243,24 @@ async function main() {
       console.log(`[${scrip.symbol}] done.`);
     } catch (err) {
       console.error(`[${scrip.symbol}] failed:`, err.message);
-      // Alert on Dhan token expiry — the most common production failure
       if (err.message.includes('DH-901') || err.message.includes('Unauthorized')) {
         await sendHealthAlert(
-          `[${scrip.symbol}] Dhan token expired (DH-901). Renew at https://auth.dhan.co and update GitHub secret DHAN_ACCESS_TOKEN.`
+          `[${scrip.symbol}] Dhan token expired. Renew at https://auth.dhan.co and update DHAN_ACCESS_TOKEN in GitHub secrets.`
         ).catch(() => {});
       }
     }
 
-    // Pause between scrips — not after the last one
     if (i < scrips.length - 1) {
-      console.log(`[throttle] waiting ${INTER_SCRIP_DELAY_MS}ms before next scrip...`);
+      console.log(`[throttle] ${INTER_SCRIP_DELAY_MS}ms...`);
       await new Promise((r) => setTimeout(r, INTER_SCRIP_DELAY_MS));
     }
   }
 
   if (!results.length) {
-    console.log('All scrips failed. No alerts to send.');
+    console.log('All scrips failed. No alerts sent.');
     return;
   }
 
-  // Correlation filter — prevent sending separate alerts for correlated scrips
-  // firing in the same direction (e.g. NIFTY + BANKNIFTY both long)
   const firedSignals = results
     .filter((r) => r.primarySignalFired)
     .map((r) => ({
@@ -304,28 +271,29 @@ async function main() {
 
   const { promoted, downgraded } = applyCorrelationFilter(firedSignals);
 
-  // Send alerts
   for (const result of results) {
     if (result.primarySignalFired && promoted.has(result.symbol)) {
-      // High-priority push to Telegram + ntfy
       await sendTradeAlert({ symbol: result.symbol, mode, narrative: result.narrative })
-        .catch((err) => console.error(`[${result.symbol}] sendTradeAlert failed:`, err.message));
+        .catch((err) => console.error(`[${result.symbol}] sendTradeAlert:`, err.message));
     } else if (mode === 'premarket') {
-      // Premarket structural digest — Telegram only, no push
       await sendStructureDigest({ symbol: result.symbol, mode, narrative: result.narrative })
-        .catch((err) => console.error(`[${result.symbol}] sendStructureDigest failed:`, err.message));
+        .catch((err) => console.error(`[${result.symbol}] sendStructureDigest:`, err.message));
     }
-    // Opening / intraday with no signal fired: complete silence
+    // intraday with no signal: silence
   }
 }
 
-main().catch(async (err) => {
-  console.error('[HEALTH] analyze.js crashed:', err.message);
-  console.error(err.stack);
-  try {
-    await sendHealthAlert(`analyze.js crashed: ${err.message}`);
-  } catch (_) {}
-  process.exit(1);
-});
+// ⚠️  CRITICAL: this guard must stay here.
+// require('./analyze') from webhook must NOT trigger main().
+if (require.main === module) {
+  main().catch(async (err) => {
+    console.error('[HEALTH] analyze.js crashed:', err.message);
+    console.error(err.stack);
+    try {
+      await sendHealthAlert(`analyze.js crashed: ${err.message}`);
+    } catch (_) {}
+    process.exit(1);
+  });
+}
 
 module.exports = { analyzeOne };
