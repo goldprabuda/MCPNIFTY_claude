@@ -6,7 +6,9 @@
  *   DHAN_ACCESS_TOKEN
  *   DHAN_CLIENT_ID
  *
- * Includes retry-with-backoff on DH-904 rate limit errors.
+ * Key discovery: the /charts/historical endpoint requires `oi: false`
+ * for EQUITY instruments (NSE_EQ). This field is not needed for INDEX
+ * instruments (IDX_I). Missing it returns DH-905.
  */
 
 const BASE_URL = 'https://api.dhan.co/v2';
@@ -50,34 +52,52 @@ async function postJSON(path, body, retries = 3, backoffMs = 2000) {
 }
 
 /**
- * Daily historical OHLC.
- * fromDate / toDate as 'YYYY-MM-DD'.
+ * Build the request body for chart endpoints.
+ *
+ * IMPORTANT: Dhan's /charts/historical requires `oi: false` for EQUITY
+ * instruments. Omitting it returns DH-905 "Missing required fields".
+ * INDEX instruments do not need this field.
  */
-async function getDailyHistorical({ securityId, exchangeSegment, instrument, fromDate, toDate }) {
-  const data = await postJSON('/charts/historical', {
-    securityId,
+function buildChartBody({ securityId, exchangeSegment, instrument, fromDate, toDate, interval }) {
+  const body = {
+    securityId: String(securityId),
     exchangeSegment,
     instrument,
     fromDate,
     toDate,
-  });
+  };
+
+  // Required for all non-INDEX instruments
+  if (instrument !== 'INDEX') {
+    body.oi = false;
+  }
+
+  // Only for intraday endpoint
+  if (interval != null) {
+    body.interval = String(interval);
+  }
+
+  return body;
+}
+
+/**
+ * Daily historical OHLC.
+ * fromDate / toDate as 'YYYY-MM-DD'.
+ */
+async function getDailyHistorical({ securityId, exchangeSegment, instrument, fromDate, toDate }) {
+  const body = buildChartBody({ securityId, exchangeSegment, instrument, fromDate, toDate });
+  const data = await postJSON('/charts/historical', body);
   return normalizeCandles(data);
 }
 
 /**
  * Intraday OHLC.
  * interval in minutes: 1 | 5 | 15 | 25 | 60
- * fromDate / toDate as 'YYYY-MM-DD HH:MM:SS' or 'YYYY-MM-DD'
+ * fromDate / toDate as 'YYYY-MM-DD'
  */
 async function getIntraday({ securityId, exchangeSegment, instrument, interval = 15, fromDate, toDate }) {
-  const data = await postJSON('/charts/intraday', {
-    securityId,
-    exchangeSegment,
-    instrument,
-    interval: String(interval),
-    fromDate,
-    toDate,
-  });
+  const body = buildChartBody({ securityId, exchangeSegment, instrument, fromDate, toDate, interval });
+  const data = await postJSON('/charts/intraday', body);
   return normalizeCandles(data);
 }
 
