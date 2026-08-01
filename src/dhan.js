@@ -5,10 +5,6 @@
  * Requires env vars:
  *   DHAN_ACCESS_TOKEN
  *   DHAN_CLIENT_ID
- *
- * Key discovery: the /charts/historical endpoint requires `oi: false`
- * for EQUITY instruments (NSE_EQ). This field is not needed for INDEX
- * instruments (IDX_I). Missing it returns DH-905.
  */
 
 const BASE_URL = 'https://api.dhan.co/v2';
@@ -23,10 +19,6 @@ function headers() {
   };
 }
 
-/**
- * POST with automatic retry on 429 rate-limit responses.
- * Waits backoffMs * attempt before each retry (2s, 4s, 6s by default).
- */
 async function postJSON(path, body, retries = 3, backoffMs = 2000) {
   for (let attempt = 1; attempt <= retries; attempt++) {
     const res = await fetch(`${BASE_URL}${path}`, {
@@ -37,47 +29,21 @@ async function postJSON(path, body, retries = 3, backoffMs = 2000) {
 
     if (res.status === 429) {
       const wait = backoffMs * attempt;
-      console.warn(`[Dhan] DH-904 rate limit on attempt ${attempt}/${retries}. Waiting ${wait}ms...`);
+      console.warn(`[Dhan] rate limit attempt ${attempt}/${retries}, waiting ${wait}ms...`);
       await sleep(wait);
       continue;
     }
 
     const data = await res.json();
     if (!res.ok) {
+      // Log the exact request body so we can diagnose DH-905 issues
+      console.error('[Dhan] request body was:', JSON.stringify(body));
+      console.error('[Dhan] response:', JSON.stringify(data));
       throw new Error(`Dhan API error ${res.status}: ${JSON.stringify(data)}`);
     }
     return data;
   }
-  throw new Error('Dhan API error: rate limit persisted after all retries (DH-904).');
-}
-
-/**
- * Build the request body for chart endpoints.
- *
- * IMPORTANT: Dhan's /charts/historical requires `oi: false` for EQUITY
- * instruments. Omitting it returns DH-905 "Missing required fields".
- * INDEX instruments do not need this field.
- */
-function buildChartBody({ securityId, exchangeSegment, instrument, fromDate, toDate, interval }) {
-  const body = {
-    securityId: String(securityId),
-    exchangeSegment,
-    instrument,
-    fromDate,
-    toDate,
-  };
-
-  // Required for all non-INDEX instruments
-  if (instrument !== 'INDEX') {
-    body.oi = false;
-  }
-
-  // Only for intraday endpoint
-  if (interval != null) {
-    body.interval = String(interval);
-  }
-
-  return body;
+  throw new Error('Dhan API error: rate limit after all retries (DH-904).');
 }
 
 /**
@@ -85,7 +51,14 @@ function buildChartBody({ securityId, exchangeSegment, instrument, fromDate, toD
  * fromDate / toDate as 'YYYY-MM-DD'.
  */
 async function getDailyHistorical({ securityId, exchangeSegment, instrument, fromDate, toDate }) {
-  const body = buildChartBody({ securityId, exchangeSegment, instrument, fromDate, toDate });
+  const body = {
+    securityId: String(securityId),
+    exchangeSegment,
+    instrument,
+    fromDate,
+    toDate,
+  };
+  console.log(`[Dhan] historical ${instrument}/${exchangeSegment} ${securityId} ${fromDate}→${toDate}`);
   const data = await postJSON('/charts/historical', body);
   return normalizeCandles(data);
 }
@@ -93,18 +66,40 @@ async function getDailyHistorical({ securityId, exchangeSegment, instrument, fro
 /**
  * Intraday OHLC.
  * interval in minutes: 1 | 5 | 15 | 25 | 60
- * fromDate / toDate as 'YYYY-MM-DD'
  */
 async function getIntraday({ securityId, exchangeSegment, instrument, interval = 15, fromDate, toDate }) {
-  const body = buildChartBody({ securityId, exchangeSegment, instrument, fromDate, toDate, interval });
+  const body = {
+    securityId: String(securityId),
+    exchangeSegment,
+    instrument,
+    interval: String(interval),
+    fromDate,
+    toDate,
+  };
+  console.log(`[Dhan] intraday ${instrument}/${exchangeSegment} ${securityId} ${interval}m`);
   const data = await postJSON('/charts/intraday', body);
   return normalizeCandles(data);
 }
 
 /**
- * Dhan returns parallel arrays — convert to [{open,high,low,close,volume,timestamp}]
- * sorted oldest to newest.
+ * Minimal test call — fetches just 7 days of data to verify connectivity
+ * for a given scrip without burning rate-limit quota.
+ * Used by the /testdhan Telegram command.
  */
+async function testHistorical({ securityId, exchangeSegment, instrument }) {
+  const toDate = new Date().toISOString().slice(0, 10);
+  const fromDate = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const body = { securityId: String(securityId), exchangeSegment, instrument, fromDate, toDate };
+  console.log('[Dhan] testHistorical body:', JSON.stringify(body));
+  const res = await fetch(`${BASE_URL}/charts/historical`, {
+    method: 'POST',
+    headers: headers(),
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  return { status: res.status, body: data, requestBody: body };
+}
+
 function normalizeCandles(raw) {
   const { open, high, low, close, volume, timestamp } = raw;
   const n = (open || []).length;
@@ -122,4 +117,4 @@ function normalizeCandles(raw) {
   return candles;
 }
 
-module.exports = { getDailyHistorical, getIntraday };
+module.exports = { getDailyHistorical, getIntraday, testHistorical };
