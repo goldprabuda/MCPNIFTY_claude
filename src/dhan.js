@@ -5,6 +5,9 @@
  * Requires env vars:
  *   DHAN_ACCESS_TOKEN
  *   DHAN_CLIENT_ID
+ *
+ * IMPORTANT: exchangeSegment and instrument must be UPPERCASE for Dhan API.
+ * We enforce this here so lowercase values in Supabase never cause DH-905.
  */
 
 const BASE_URL = 'https://api.dhan.co/v2';
@@ -36,9 +39,8 @@ async function postJSON(path, body, retries = 3, backoffMs = 2000) {
 
     const data = await res.json();
     if (!res.ok) {
-      // Log the exact request body so we can diagnose DH-905 issues
-      console.error('[Dhan] request body was:', JSON.stringify(body));
-      console.error('[Dhan] response:', JSON.stringify(data));
+      console.error('[Dhan] failed request body:', JSON.stringify(body));
+      console.error('[Dhan] error response:', JSON.stringify(data));
       throw new Error(`Dhan API error ${res.status}: ${JSON.stringify(data)}`);
     }
     return data;
@@ -53,12 +55,12 @@ async function postJSON(path, body, retries = 3, backoffMs = 2000) {
 async function getDailyHistorical({ securityId, exchangeSegment, instrument, fromDate, toDate }) {
   const body = {
     securityId: String(securityId),
-    exchangeSegment,
-    instrument,
+    exchangeSegment: exchangeSegment.toUpperCase(),   // Dhan requires uppercase
+    instrument: instrument.toUpperCase(),              // Dhan requires uppercase
     fromDate,
     toDate,
   };
-  console.log(`[Dhan] historical ${instrument}/${exchangeSegment} ${securityId} ${fromDate}→${toDate}`);
+  console.log(`[Dhan] historical ${body.instrument}/${body.exchangeSegment} id=${securityId} ${fromDate}→${toDate}`);
   const data = await postJSON('/charts/historical', body);
   return normalizeCandles(data);
 }
@@ -70,26 +72,31 @@ async function getDailyHistorical({ securityId, exchangeSegment, instrument, fro
 async function getIntraday({ securityId, exchangeSegment, instrument, interval = 15, fromDate, toDate }) {
   const body = {
     securityId: String(securityId),
-    exchangeSegment,
-    instrument,
+    exchangeSegment: exchangeSegment.toUpperCase(),   // Dhan requires uppercase
+    instrument: instrument.toUpperCase(),              // Dhan requires uppercase
     interval: String(interval),
     fromDate,
     toDate,
   };
-  console.log(`[Dhan] intraday ${instrument}/${exchangeSegment} ${securityId} ${interval}m`);
+  console.log(`[Dhan] intraday ${body.instrument}/${body.exchangeSegment} id=${securityId} ${interval}m`);
   const data = await postJSON('/charts/intraday', body);
   return normalizeCandles(data);
 }
 
 /**
- * Minimal test call — fetches just 7 days of data to verify connectivity
- * for a given scrip without burning rate-limit quota.
+ * Minimal test call — 7 days of data.
  * Used by the /testdhan Telegram command.
  */
 async function testHistorical({ securityId, exchangeSegment, instrument }) {
   const toDate = new Date().toISOString().slice(0, 10);
   const fromDate = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-  const body = { securityId: String(securityId), exchangeSegment, instrument, fromDate, toDate };
+  const body = {
+    securityId: String(securityId),
+    exchangeSegment: exchangeSegment.toUpperCase(),
+    instrument: instrument.toUpperCase(),
+    fromDate,
+    toDate,
+  };
   console.log('[Dhan] testHistorical body:', JSON.stringify(body));
   const res = await fetch(`${BASE_URL}/charts/historical`, {
     method: 'POST',
