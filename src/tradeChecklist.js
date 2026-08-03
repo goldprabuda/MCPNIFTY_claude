@@ -18,6 +18,7 @@ const { rsi, vwap, volumeTrend } = require('./indicators');
 // ── Gate functions ──────────────────────────────────────────────────────────
 
 function directionCheck({ smcTrend, coi5mDirection, primarySignal }) {
+  // Primary signal (backtested EQH/EQL sweep-reversal) takes precedence
   if (primarySignal?.fired) {
     return { status: 'pass', note: primarySignal.reason };
   }
@@ -25,12 +26,31 @@ function directionCheck({ smcTrend, coi5mDirection, primarySignal }) {
     return { status: 'fail', note: primarySignal.reason };
   }
   if (!smcTrend) return { status: 'unknown', note: 'No SMC trend established yet and no sweep detected.' };
-  if (!coi5mDirection) return { status: 'unknown', note: `SMC reads ${smcTrend} — 5m COI not wired, direction half-confirmed.` };
-  const agree = (smcTrend === 'up' && coi5mDirection === 'long_buildup')
-             || (smcTrend === 'down' && coi5mDirection === 'short_buildup');
-  return agree
-    ? { status: 'pass',  note: `SMC ${smcTrend} + COI ${coi5mDirection} agree.` }
-    : { status: 'fail',  note: `SMC ${smcTrend} but COI shows ${coi5mDirection} — direction contested.` };
+
+  // OI direction from option chain PCR (proxy for futures COI)
+  // coi5mDirection: long_buildup | short_buildup | short_covering | long_unwinding
+  if (!coi5mDirection) {
+    return { status: 'unknown', note: `SMC reads ${smcTrend} — OI direction pending (option chain needed).` };
+  }
+
+  const ALIGNED = {
+    'up':   ['long_buildup'],                        // strong bullish confirmation
+    'down': ['short_buildup'],                       // strong bearish confirmation
+  };
+  const WEAK = {
+    'up':   ['short_covering'],                      // price up but PCR rising = caution
+    'down': ['long_unwinding'],                      // price down but PCR falling = weak
+  };
+  const aligned = ALIGNED[smcTrend] || [];
+  const weak    = WEAK[smcTrend]    || [];
+
+  if (aligned.includes(coi5mDirection)) {
+    return { status: 'pass', note: `SMC ${smcTrend} + OI ${coi5mDirection} agree — strong directional signal.` };
+  }
+  if (weak.includes(coi5mDirection)) {
+    return { status: 'warn', note: `SMC ${smcTrend} + OI ${coi5mDirection} — same direction but weak conviction. Size down.` };
+  }
+  return { status: 'fail', note: `SMC ${smcTrend} but OI shows ${coi5mDirection} — direction contested by option chain data.` };
 }
 
 function htfAlignmentCheck({ primaryDirection, htfTrends }) {
