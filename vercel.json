@@ -3,13 +3,14 @@
   "name": "smc-watchlist-bot",
   "functions": {
     "api/telegram-webhook.js": { "maxDuration": 30 },
-    "api/health.js": { "maxDuration": 10 }
+    "api/health.js":           { "maxDuration": 10 },
+    "api/dashboard-data.js":   { "maxDuration": 15 },
+    "api/dashboard.js":        { "maxDuration": 10 }
   },
   "routes": [
-    { "src": "/api/(.*)", "dest": "/api/$1" },
-    { "src": "/(.*)", "dest": "/api/health" }
+    { "src": "/dashboard",  "dest": "/api/dashboard" },
+    { "src": "/api/(.*)",   "dest": "/api/$1" },
+    { "src": "/(.*)",       "dest": "/api/health" }
   ],
-  "env": {
-    "NODE_ENV": "production"
-  }
+  "env": { "NODE_ENV": "production" }
 }
