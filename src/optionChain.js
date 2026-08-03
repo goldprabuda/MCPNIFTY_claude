@@ -1,17 +1,15 @@
 /**
- * src/optionChain.js — fills the three checklist gates that were "unknown":
+ * src/optionChain.js — fills three checklist gates:
  *   volatility (raw IV%), theta (days to expiry), liquidity (bid-ask, OI)
+ *   + PCR-based OI direction (proxy for 5m futures COI direction)
  *
- * Endpoints confirmed from official Dhan v2 documentation:
- *   POST https://api.dhan.co/v2/optionchain/expirylist  ← expiry list
- *   POST https://api.dhan.co/v2/optionchain             ← option chain
+ * Endpoints (confirmed from Dhan v2 docs):
+ *   POST /v2/optionchain/expirylist  — expiry dates
+ *   POST /v2/optionchain             — full chain with OI, greeks, bid/ask
  *
- * Response format (from docs):
- *   resp.data.last_price  → underlying LTP
- *   resp.data.oc          → object keyed by strike string e.g. "24200.000000"
- *     each strike: { ce: { implied_volatility, last_price, oi,
- *                           top_bid_price, top_ask_price, volume, greeks },
- *                    pe: { ... } }
+ * Response: resp.data.oc is an object keyed by strike string "24200.000000"
+ * Each strike: { ce: { implied_volatility, last_price, oi, previous_oi,
+ *                       top_bid_price, top_ask_price, ... }, pe: { ... } }
  *
  * Rate limit: 1 unique request per 3 seconds (Dhan docs).
  */
@@ -44,19 +42,13 @@ async function getNearestExpiry(securityId, exchangeSegment) {
     UnderlyingScrip: Number(securityId),
     UnderlyingSeg: exchangeSegment.toUpperCase(),
   });
-
   const dates = resp?.data || [];
   if (!dates.length) {
-    console.warn(`[optionChain] expirylist returned no dates for ${securityId}:`, JSON.stringify(resp));
+    console.warn(`[optionChain] expirylist empty for ${securityId}:`, JSON.stringify(resp));
     return null;
   }
-
   const today = new Date(); today.setHours(0, 0, 0, 0);
-  const future = dates
-    .map(d => new Date(d))
-    .filter(d => d >= today)
-    .sort((a, b) => a - b);
-
+  const future = dates.map(d => new Date(d)).filter(d => d >= today).sort((a, b) => a - b);
   return future[0] || null;
 }
 
@@ -65,41 +57,49 @@ function daysTo(d) {
   return Math.max(0, Math.ceil((d - new Date()) / (1000 * 60 * 60 * 24)));
 }
 
-// ── Option chain parsing ─────────────────────────────────────────────────────
+// ── ATM detection ────────────────────────────────────────────────────────────
 
-/**
- * Dhan returns oc as a dictionary: { "24200.000000": { ce: {...}, pe: {...} } }
- * Convert to a sorted array and find the strike closest to currentPrice.
- */
 function findATMFromOC(oc, currentPrice) {
   if (!oc || typeof oc !== 'object') return null;
-
-  let bestStrikeKey = null;
-  let bestDiff = Infinity;
-
-  for (const strikeKey of Object.keys(oc)) {
-    const strike = parseFloat(strikeKey);
-    if (isNaN(strike)) continue;
-    const diff = Math.abs(strike - currentPrice);
-    if (diff < bestDiff) { bestDiff = diff; bestStrikeKey = strikeKey; }
+  let bestKey = null, bestDiff = Infinity;
+  for (const key of Object.keys(oc)) {
+    const diff = Math.abs(parseFloat(key) - currentPrice);
+    if (diff < bestDiff) { bestDiff = diff; bestKey = key; }
   }
+  if (!bestKey) return null;
+  return { strikePrice: parseFloat(bestKey), ce: oc[bestKey]?.ce || {}, pe: oc[bestKey]?.pe || {} };
+}
 
-  if (!bestStrikeKey) return null;
+// ── PCR-based OI direction ───────────────────────────────────────────────────
+//
+// Put-Call Ratio (PCR) = Total PE OI / Total CE OI across ALL strikes.
+// PCR direction combined with price trend gives a proxy for futures COI:
+//
+//   Price UP  + PCR falling = Long buildup  (real bullish — calls > puts, longs adding)
+//   Price UP  + PCR rising  = Short covering (price up but hedging increasing — caution)
+//   Price DOWN + PCR rising  = Short buildup (real bearish — puts > calls, shorts adding)
+//   Price DOWN + PCR falling = Long unwinding (price down but hedging easing — weak move)
+//
+// This uses OPTION CHAIN OI, not futures OI. It's a proxy, not identical to
+// 5-min futures COI, but it's derived from the same data we already fetch and
+// reflects real positional intent of market participants.
 
-  const row = oc[bestStrikeKey];
-  return {
-    strikePrice: parseFloat(bestStrikeKey),
-    ce: row?.ce || {},
-    pe: row?.pe || {},
-  };
+function computePCR(oc) {
+  let totalCE = 0, totalPE = 0, prevCE = 0, prevPE = 0;
+  for (const row of Object.values(oc)) {
+    totalCE += Number(row?.ce?.oi          || 0);
+    totalPE += Number(row?.pe?.oi          || 0);
+    prevCE  += Number(row?.ce?.previous_oi || 0);
+    prevPE  += Number(row?.pe?.previous_oi || 0);
+  }
+  const pcr     = totalCE > 0 ? totalPE / totalCE : null;
+  const prevPcr = prevCE  > 0 ? prevPE  / prevCE  : null;
+  const pcrRising = (pcr != null && prevPcr != null) ? pcr > prevPcr : null;
+  return { pcr, prevPcr, pcrRising, totalCE, totalPE };
 }
 
 // ── Main export ───────────────────────────────────────────────────────────────
 
-/**
- * @param scrip        - watchlist row (security_id, exchange_segment, instrument, symbol)
- * @param currentPrice - latest close price, used to find the ATM strike
- */
 async function getOptionChainData(scrip, currentPrice) {
   try {
     const expiry = await getNearestExpiry(scrip.security_id, scrip.exchange_segment);
@@ -107,7 +107,8 @@ async function getOptionChainData(scrip, currentPrice) {
     const expiryStr = expiry ? expiry.toISOString().slice(0, 10) : null;
 
     if (!expiryStr) {
-      return { expiry: null, daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null, strikeOI: null };
+      return { expiry: null, daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null,
+               strikeOI: null, pcr: null, pcrRising: null };
     }
 
     const resp = await postDhan('/optionchain', {
@@ -116,51 +117,49 @@ async function getOptionChainData(scrip, currentPrice) {
       Expiry: expiryStr,
     });
 
-    // Use underlying LTP from option chain response if available
-    const underlyingLTP = resp?.data?.last_price;
-    const priceForATM = underlyingLTP || currentPrice;
-
+    const priceForATM = resp?.data?.last_price || currentPrice;
     const oc = resp?.data?.oc;
     if (!oc) {
-      console.warn(`[optionChain] ${scrip.symbol}: no oc in response. Keys:`, Object.keys(resp?.data || {}));
-      return { expiry: expiryStr, daysToExpiry, ivAtm: null, bidAskSpreadPct: null, strikeOI: null };
+      console.warn(`[optionChain] ${scrip.symbol}: no oc in response`);
+      return { expiry: expiryStr, daysToExpiry, ivAtm: null, bidAskSpreadPct: null,
+               strikeOI: null, pcr: null, pcrRising: null };
     }
 
+    // ATM data
     const atm = findATMFromOC(oc, priceForATM);
-    if (!atm) {
-      console.warn(`[optionChain] ${scrip.symbol}: ATM not found near ${priceForATM}`);
-      return { expiry: expiryStr, daysToExpiry, ivAtm: null, bidAskSpreadPct: null, strikeOI: null };
-    }
+    const { ce, pe } = atm || { ce: {}, pe: {} };
 
-    const { ce, pe } = atm;
-    console.log(`[optionChain] ${scrip.symbol} ATM ${atm.strikePrice} iv_ce=${ce.implied_volatility} bid=${ce.top_bid_price} ask=${ce.top_ask_price} oi=${ce.oi}`);
-
-    // IV: average of CE and PE implied volatility at ATM
+    // IV: average ATM CE + PE
     const ceIV = ce.implied_volatility != null ? Number(ce.implied_volatility) : null;
     const peIV = pe.implied_volatility != null ? Number(pe.implied_volatility) : null;
-    let ivAtm = null;
-    if (ceIV != null && peIV != null) ivAtm = (ceIV + peIV) / 2;
-    else ivAtm = ceIV ?? peIV ?? null;
+    const ivAtm = (ceIV != null && peIV != null) ? (ceIV + peIV) / 2 : ceIV ?? peIV ?? null;
 
-    // Bid-ask spread % on CE leg (most liquid for directional call trades)
-    let bidAskSpreadPct = null;
-    const bid = ce.top_bid_price != null ? Number(ce.top_bid_price) : null;
-    const ask = ce.top_ask_price != null ? Number(ce.top_ask_price) : null;
-    const ltp = ce.last_price    != null ? Number(ce.last_price)    : null;
-    if (bid != null && ask != null && ltp > 0) {
-      bidAskSpreadPct = Math.round(((ask - bid) / ltp) * 10000) / 100;
-    }
+    // Bid-ask spread % on CE
+    const bid = Number(ce.top_bid_price || 0), ask = Number(ce.top_ask_price || 0);
+    const ltp = Number(ce.last_price || 0);
+    const bidAskSpreadPct = (bid && ask && ltp > 0)
+      ? Math.round(((ask - bid) / ltp) * 10000) / 100
+      : null;
 
-    // OI: sum CE + PE at ATM
-    const ceOI = ce.oi != null ? Number(ce.oi) : 0;
-    const peOI = pe.oi != null ? Number(pe.oi) : 0;
+    // OI at ATM
+    const ceOI = Number(ce.oi || 0), peOI = Number(pe.oi || 0);
     const strikeOI = (ceOI || peOI) ? ceOI + peOI : null;
 
-    return { expiry: expiryStr, daysToExpiry, ivAtm, bidAskSpreadPct, strikeOI };
+    // PCR across ALL strikes (for OI direction gate)
+    const { pcr, pcrRising, totalCE, totalPE } = computePCR(oc);
+
+    if (atm) {
+      console.log(`[optionChain] ${scrip.symbol} expiry=${expiryStr} ATM=${atm.strikePrice} ` +
+        `iv=${ivAtm?.toFixed(1)}% spread=${bidAskSpreadPct}% PCR=${pcr?.toFixed(2)} pcrRising=${pcrRising}`);
+    }
+
+    return { expiry: expiryStr, daysToExpiry, ivAtm, bidAskSpreadPct, strikeOI,
+             pcr, pcrRising, totalCE, totalPE };
 
   } catch (err) {
     console.warn(`[optionChain] ${scrip.symbol} failed (non-fatal):`, err.message);
-    return { expiry: null, daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null, strikeOI: null };
+    return { expiry: null, daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null,
+             strikeOI: null, pcr: null, pcrRising: null };
   }
 }
 
