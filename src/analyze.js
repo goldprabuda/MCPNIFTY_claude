@@ -115,8 +115,22 @@ async function analyzeOne(scrip, mode) {
   const derivedTarget = dir === 'up'   ? structure.liquidity?.eqhUnswept?.[0]?.price
                       : dir === 'down' ? structure.liquidity?.eqlUnswept?.[0]?.price : null;
 
+  // Derive OI direction from PCR movement + SMC trend
+  // PCR rising + price down = short buildup (bearish confirmed)
+  // PCR falling + price up  = long buildup  (bullish confirmed)
+  // PCR rising + price up   = short covering (caution, not strong)
+  // PCR falling + price down = long unwinding (weak bearish)
+  let oiDirection = null;
+  if (optData.pcrRising != null && structure.trend) {
+    const up = structure.trend === 'up';
+    if ( up && !optData.pcrRising) oiDirection = 'long_buildup';
+    if ( up &&  optData.pcrRising) oiDirection = 'short_covering';
+    if (!up &&  optData.pcrRising) oiDirection = 'short_buildup';
+    if (!up && !optData.pcrRising) oiDirection = 'long_unwinding';
+  }
+
   const checklist = runTradeChecklist({
-    direction: { smcTrend: structure.trend, coi5mDirection: null, primarySignal },
+    direction: { smcTrend: structure.trend, coi5mDirection: oiDirection, primarySignal },
     htf:       { primaryDirection: structure.trend, htfTrends },
     levels:    { currentPrice: structure.currentPrice, orderBlocks: structure.orderBlocks, premiumDiscount: structure.macroPremiumDiscount },
     volatility: { ivAtm: optData.ivAtm, instrument: scrip.instrument },  // raw IV% + type for correct thresholds
