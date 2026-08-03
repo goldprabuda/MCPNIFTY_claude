@@ -119,7 +119,7 @@ async function analyzeOne(scrip, mode) {
     direction: { smcTrend: structure.trend, coi5mDirection: null, primarySignal },
     htf:       { primaryDirection: structure.trend, htfTrends },
     levels:    { currentPrice: structure.currentPrice, orderBlocks: structure.orderBlocks, premiumDiscount: structure.macroPremiumDiscount },
-    volatility: { ivPercentile: optData.ivAtm },        // real IV now
+    volatility: { ivAtm: optData.ivAtm, instrument: scrip.instrument },  // raw IV% + type for correct thresholds
     theta:     { daysToExpiry: optData.daysToExpiry, minDaysRequired: 1 },  // real expiry now
     liquidity: { bidAskSpreadPct: optData.bidAskSpreadPct, volume: null, openInterest: optData.strikeOI },  // real data now
     momentum:  { primaryDirection: structure.trend, rsiValue, price: structure.currentPrice, vwapValue, volumeExpanding: volTrend?.expanding },
