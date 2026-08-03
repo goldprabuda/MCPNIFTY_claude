@@ -124,7 +124,39 @@ module.exports = async (req, res) => {
         break;
       }
 
-      // P5: Dhan token renewal walkthrough
+      case '/testchain': {
+        // Diagnostic: verify option chain API works and show raw data
+        const [symbol] = args;
+        if (!symbol) { await reply(chatId, 'Usage: /testchain SYMBOL (e.g. /testchain NIFTY)'); break; }
+        const list = await getActiveWatchlist();
+        const scrip = list.find(s => s.symbol.toUpperCase() === symbol.toUpperCase());
+        if (!scrip) { await reply(chatId, `${symbol.toUpperCase()} not in watchlist.`); break; }
+        await reply(chatId, `Testing option chain for ${scrip.symbol}...`);
+        try {
+          const { getOptionChainData } = require('../src/optionChain');
+          // get current price first
+          const { getDailyHistorical } = require('../src/dhan');
+          const today = new Date().toISOString().slice(0, 10);
+          const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+          const candles = await getDailyHistorical({ securityId: scrip.security_id, exchangeSegment: scrip.exchange_segment, instrument: scrip.instrument, fromDate: weekAgo, toDate: today });
+          const currentPrice = candles[candles.length - 1]?.close;
+          const data = await getOptionChainData(scrip, currentPrice);
+          await reply(chatId,
+            `Option chain: ${scrip.symbol}\n` +
+            `Current price: ₹${currentPrice}\n` +
+            `Nearest expiry: ${data.expiry || 'not found'}\n` +
+            `Days to expiry: ${data.daysToExpiry ?? 'unknown'}\n` +
+            `IV at ATM: ${data.ivAtm != null ? data.ivAtm.toFixed(1) + '%' : 'unknown — check GitHub Actions logs for field names'}\n` +
+            `Bid-ask spread: ${data.bidAskSpreadPct != null ? data.bidAskSpreadPct + '%' : 'unknown'}\n` +
+            `Strike OI: ${data.strikeOI != null ? data.strikeOI.toLocaleString('en-IN') : 'unknown'}`
+          );
+        } catch (err) {
+          await reply(chatId, `Option chain test failed: ${err.message}`);
+        }
+        break;
+      }
+
+
       case '/tokenhelp': {
         await reply(chatId,
           '🔑 DHAN TOKEN RENEWAL\n\n' +
@@ -165,8 +197,9 @@ module.exports = async (req, res) => {
           '/list\n' +
           '/analyze SYMBOL\n' +
           '/stats SYMBOL\n' +
-          '/testdhan SYMBOL\n' +
-          '/tokenhelp  ← Dhan token renewal steps\n' +
+          '/testdhan SYMBOL    ← verify Dhan OHLC API\n' +
+          '/testchain SYMBOL   ← verify option chain (IV/theta/OI)\n' +
+          '/tokenhelp          ← Dhan token renewal steps\n' +
           '/health'
         );
     }
