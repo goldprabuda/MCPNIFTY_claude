@@ -2,13 +2,21 @@
  * src/optionChain.js — fills the three checklist gates that were "unknown":
  *   volatility (raw IV%), theta (days to expiry), liquidity (bid-ask, OI)
  *
- * FIX LOG:
- *   v2 - Corrected double /v2 in URL (was hitting /v2/v2/expirylist)
- *   v2 - Added raw response logging so field names can be verified on first deploy
- *   v2 - Try exhaustive list of possible field names for CE/PE legs
+ * Endpoints confirmed from official Dhan v2 documentation:
+ *   POST https://api.dhan.co/v2/optionchain/expirylist  ← expiry list
+ *   POST https://api.dhan.co/v2/optionchain             ← option chain
+ *
+ * Response format (from docs):
+ *   resp.data.last_price  → underlying LTP
+ *   resp.data.oc          → object keyed by strike string e.g. "24200.000000"
+ *     each strike: { ce: { implied_volatility, last_price, oi,
+ *                           top_bid_price, top_ask_price, volume, greeks },
+ *                    pe: { ... } }
+ *
+ * Rate limit: 1 unique request per 3 seconds (Dhan docs).
  */
 
-const BASE = 'https://api.dhan.co/v2';   // paths below start with /  (no /v2 prefix)
+const BASE = 'https://api.dhan.co/v2';
 
 function authHeaders() {
   return {
@@ -19,8 +27,7 @@ function authHeaders() {
 }
 
 async function postDhan(path, body) {
-  const url = `${BASE}${path}`;          // e.g. https://api.dhan.co/v2/expirylist
-  const res = await fetch(url, {
+  const res = await fetch(`${BASE}${path}`, {
     method: 'POST',
     headers: authHeaders(),
     body: JSON.stringify(body),
@@ -30,20 +37,26 @@ async function postDhan(path, body) {
   return data;
 }
 
+// ── Expiry list ──────────────────────────────────────────────────────────────
+
 async function getNearestExpiry(securityId, exchangeSegment) {
-  const resp = await postDhan('/expirylist', {     // ← fixed: was '/v2/expirylist'
+  const resp = await postDhan('/optionchain/expirylist', {
     UnderlyingScrip: Number(securityId),
     UnderlyingSeg: exchangeSegment.toUpperCase(),
   });
 
-  // Dhan may return dates in `data`, `expiryList`, or `Expirylist`
-  const dates = resp?.data || resp?.expiryList || resp?.Expirylist || [];
+  const dates = resp?.data || [];
   if (!dates.length) {
-    console.warn('[optionChain] expirylist returned no dates:', JSON.stringify(resp));
+    console.warn(`[optionChain] expirylist returned no dates for ${securityId}:`, JSON.stringify(resp));
     return null;
   }
+
   const today = new Date(); today.setHours(0, 0, 0, 0);
-  const future = dates.map(d => new Date(d)).filter(d => d >= today).sort((a, b) => a - b);
+  const future = dates
+    .map(d => new Date(d))
+    .filter(d => d >= today)
+    .sort((a, b) => a - b);
+
   return future[0] || null;
 }
 
@@ -52,57 +65,40 @@ function daysTo(d) {
   return Math.max(0, Math.ceil((d - new Date()) / (1000 * 60 * 60 * 24)));
 }
 
-function findATM(chain, currentPrice) {
-  if (!Array.isArray(chain) || !chain.length || !currentPrice) return null;
-  return chain.reduce((best, row) => {
-    // try every possible field name Dhan might use for strike price
-    const sp = row.strike_price ?? row.strikePrice ?? row.STRIKE_PRICE
-            ?? row.StrikePrice ?? row.strikeprice ?? null;
-    if (sp == null) return best;
-    const bestSp = best
-      ? (best.strike_price ?? best.strikePrice ?? best.STRIKE_PRICE ?? best.StrikePrice ?? 0)
-      : 0;
-    return Math.abs(sp - currentPrice) < Math.abs(bestSp - currentPrice) ? row : best;
-  }, null);
-}
-
-function extractLeg(legObj) {
-  if (!legObj || typeof legObj !== 'object') {
-    return { ltp: null, oi: null, bid: null, ask: null, iv: null, volume: null };
-  }
-  // Try every field name variant Dhan might use
-  const get = (...keys) => { for (const k of keys) if (legObj[k] != null) return legObj[k]; return null; };
-  return {
-    ltp:    get('ltp', 'last_price', 'lastTradedPrice', 'lastPrice', 'LTP'),
-    oi:     get('oi', 'open_interest', 'openInterest', 'OI', 'openInt'),
-    bid:    get('bid_price', 'bidPrice', 'bid', 'BID', 'bidRate'),
-    ask:    get('ask_price', 'askPrice', 'ask', 'ASK', 'askRate'),
-    iv:     get('iv', 'implied_volatility', 'impliedVolatility', 'IV', 'impVol'),
-    volume: get('volume', 'vol', 'tradedVolume', 'Volume'),
-  };
-}
-
-function normalizeRow(row) {
-  if (!row) return null;
-
-  // Try every possible nesting Dhan might use for CE/PE legs
-  const ceRaw = row.CE ?? row.call_CE ?? row.callData ?? row.callOption
-              ?? row.CALL ?? row.ce ?? row.Call ?? null;
-  const peRaw = row.PE ?? row.put_PE ?? row.putData  ?? row.putOption
-              ?? row.PUT ?? row.pe ?? row.Put ?? null;
-
-  return {
-    strikePrice: row.strike_price ?? row.strikePrice ?? row.STRIKE_PRICE ?? row.StrikePrice,
-    ce: extractLeg(ceRaw),
-    pe: extractLeg(peRaw),
-  };
-}
+// ── Option chain parsing ─────────────────────────────────────────────────────
 
 /**
- * Main export — returns data for the three checklist gates.
- * Degrades gracefully: returns null for any field it can't find.
- * @param scrip  - watchlist row (security_id, exchange_segment, instrument, symbol)
- * @param currentPrice - latest price to locate the ATM strike
+ * Dhan returns oc as a dictionary: { "24200.000000": { ce: {...}, pe: {...} } }
+ * Convert to a sorted array and find the strike closest to currentPrice.
+ */
+function findATMFromOC(oc, currentPrice) {
+  if (!oc || typeof oc !== 'object') return null;
+
+  let bestStrikeKey = null;
+  let bestDiff = Infinity;
+
+  for (const strikeKey of Object.keys(oc)) {
+    const strike = parseFloat(strikeKey);
+    if (isNaN(strike)) continue;
+    const diff = Math.abs(strike - currentPrice);
+    if (diff < bestDiff) { bestDiff = diff; bestStrikeKey = strikeKey; }
+  }
+
+  if (!bestStrikeKey) return null;
+
+  const row = oc[bestStrikeKey];
+  return {
+    strikePrice: parseFloat(bestStrikeKey),
+    ce: row?.ce || {},
+    pe: row?.pe || {},
+  };
+}
+
+// ── Main export ───────────────────────────────────────────────────────────────
+
+/**
+ * @param scrip        - watchlist row (security_id, exchange_segment, instrument, symbol)
+ * @param currentPrice - latest close price, used to find the ATM strike
  */
 async function getOptionChainData(scrip, currentPrice) {
   try {
@@ -111,50 +107,53 @@ async function getOptionChainData(scrip, currentPrice) {
     const expiryStr = expiry ? expiry.toISOString().slice(0, 10) : null;
 
     if (!expiryStr) {
-      console.warn(`[optionChain] ${scrip.symbol}: no upcoming expiry found`);
       return { expiry: null, daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null, strikeOI: null };
     }
 
-    const resp = await postDhan('/optionchain', {   // ← fixed: was '/v2/optionchain'
+    const resp = await postDhan('/optionchain', {
       UnderlyingScrip: Number(scrip.security_id),
       UnderlyingSeg: scrip.exchange_segment.toUpperCase(),
       Expiry: expiryStr,
     });
 
-    // Log raw structure once so field names can be confirmed (shows just first element)
-    const rawChain = resp?.data ?? resp?.OptionChain ?? resp?.optionChain ?? resp ?? [];
-    const chain = Array.isArray(rawChain) ? rawChain : [];
-    if (chain.length) {
-      console.log(`[optionChain] ${scrip.symbol} raw sample row keys:`, Object.keys(chain[0]));
-      const firstLegKey = Object.keys(chain[0]).find(k => typeof chain[0][k] === 'object' && chain[0][k] !== null && !Array.isArray(chain[0][k]));
-      if (firstLegKey) console.log(`[optionChain] ${scrip.symbol} first leg (${firstLegKey}) keys:`, Object.keys(chain[0][firstLegKey] || {}));
-    } else {
-      console.warn(`[optionChain] ${scrip.symbol}: empty chain. Raw response keys:`, Object.keys(resp || {}));
-    }
+    // Use underlying LTP from option chain response if available
+    const underlyingLTP = resp?.data?.last_price;
+    const priceForATM = underlyingLTP || currentPrice;
 
-    const atm = normalizeRow(findATM(chain, currentPrice));
-    if (!atm) {
-      console.warn(`[optionChain] ${scrip.symbol}: no ATM strike found near ${currentPrice}`);
+    const oc = resp?.data?.oc;
+    if (!oc) {
+      console.warn(`[optionChain] ${scrip.symbol}: no oc in response. Keys:`, Object.keys(resp?.data || {}));
       return { expiry: expiryStr, daysToExpiry, ivAtm: null, bidAskSpreadPct: null, strikeOI: null };
     }
 
-    console.log(`[optionChain] ${scrip.symbol} ATM ${atm.strikePrice}: CE iv=${atm.ce.iv} bid=${atm.ce.bid} ask=${atm.ce.ask} oi=${atm.ce.oi}`);
+    const atm = findATMFromOC(oc, priceForATM);
+    if (!atm) {
+      console.warn(`[optionChain] ${scrip.symbol}: ATM not found near ${priceForATM}`);
+      return { expiry: expiryStr, daysToExpiry, ivAtm: null, bidAskSpreadPct: null, strikeOI: null };
+    }
 
-    // IV: average of CE + PE at ATM
-    const ceIV = atm.ce.iv, peIV = atm.pe.iv;
+    const { ce, pe } = atm;
+    console.log(`[optionChain] ${scrip.symbol} ATM ${atm.strikePrice} iv_ce=${ce.implied_volatility} bid=${ce.top_bid_price} ask=${ce.top_ask_price} oi=${ce.oi}`);
+
+    // IV: average of CE and PE implied volatility at ATM
+    const ceIV = ce.implied_volatility != null ? Number(ce.implied_volatility) : null;
+    const peIV = pe.implied_volatility != null ? Number(pe.implied_volatility) : null;
     let ivAtm = null;
     if (ceIV != null && peIV != null) ivAtm = (ceIV + peIV) / 2;
     else ivAtm = ceIV ?? peIV ?? null;
 
-    // Bid-ask spread % on CE leg (call = what you'd buy for a long trade)
+    // Bid-ask spread % on CE leg (most liquid for directional call trades)
     let bidAskSpreadPct = null;
-    if (atm.ce.bid != null && atm.ce.ask != null && atm.ce.ltp > 0) {
-      bidAskSpreadPct = Math.round(((atm.ce.ask - atm.ce.bid) / atm.ce.ltp) * 10000) / 100;
+    const bid = ce.top_bid_price != null ? Number(ce.top_bid_price) : null;
+    const ask = ce.top_ask_price != null ? Number(ce.top_ask_price) : null;
+    const ltp = ce.last_price    != null ? Number(ce.last_price)    : null;
+    if (bid != null && ask != null && ltp > 0) {
+      bidAskSpreadPct = Math.round(((ask - bid) / ltp) * 10000) / 100;
     }
 
-    // OI: sum of CE + PE at ATM
-    const ceOI = atm.ce.oi ?? 0;
-    const peOI = atm.pe.oi ?? 0;
+    // OI: sum CE + PE at ATM
+    const ceOI = ce.oi != null ? Number(ce.oi) : 0;
+    const peOI = pe.oi != null ? Number(pe.oi) : 0;
     const strikeOI = (ceOI || peOI) ? ceOI + peOI : null;
 
     return { expiry: expiryStr, daysToExpiry, ivAtm, bidAskSpreadPct, strikeOI };
