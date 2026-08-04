@@ -1,89 +1,99 @@
 /**
- * tradeLog.js — forward paper-trading log for the primary signal.
- *
- * Every time detectPrimarySignal() fires live, log it with logSignal()
- * BEFORE the outcome is known. Each subsequent intraday run calls
- * checkOpenTrades() to see if price has since hit the stop or target on
- * any open-logged trade, and closes it out. This is how the "promising but
- * not proven" caveat from the stress test gets resolved with real forward
- * data instead of more historical backtesting.
+ * src/tradeLog.js — forward paper-trade logging for the signal engine.
+ * Logs every fired signal before the outcome is known.
+ * Auto-closes when price hits stop or target.
+ * /stats in Telegram reads getLiveStats() to show the live track record.
  */
 const { createClient } = require('@supabase/supabase-js');
-const { atr } = require('./indicators');
 
 function client() {
   return createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
 }
 
-const ATR_STOP_MULT = 1.5;
-const ATR_TARGET_MULT = 3; // matches backtest/pnl.js so live results are comparable to the backtest
+/**
+ * Log a new open trade. Accepts explicit prices (from signal engine)
+ * or derives them from candles (legacy).
+ */
+async function logSignal({ symbol, direction, reason, entryPrice, stopPrice, targetPrice, candles }) {
+  let entry = entryPrice, stop = stopPrice, target = targetPrice;
 
-async function logSignal({ symbol, direction, reason, candles }) {
-  const atrSeries = atr(candles, 14);
-  const a = atrSeries[atrSeries.length - 1];
-  const entry = candles[candles.length - 1].close;
-  if (a == null) return null; // not enough history to size a stop yet
+  // Legacy fallback: compute from candles if explicit prices not provided
+  if ((entry == null || stop == null || target == null) && candles && candles.length) {
+    const last = candles[candles.length - 1];
+    entry  = entry  ?? last.close;
+    stop   = stop   ?? (direction === 'long' ? last.low  * 0.995 : last.high * 1.005);
+    target = target ?? (direction === 'long' ? last.high * 1.01  : last.low  * 0.99);
+  }
 
-  const stopPrice = direction === 'long' ? entry - a * ATR_STOP_MULT : entry + a * ATR_STOP_MULT;
-  const targetPrice = direction === 'long' ? entry + a * ATR_TARGET_MULT : entry - a * ATR_TARGET_MULT;
+  if (!entry) return null;
 
   const { data, error } = await client()
     .from('trade_log')
-    .insert({ symbol, direction, reason, entry_price: entry, stop_price: stopPrice, target_price: targetPrice })
-    .select();
-  if (error) throw error;
-  return data[0];
+    .insert([{ symbol, direction, reason, entry_price: entry, stop_price: stop, target_price: target }])
+    .select()
+    .single();
+
+  if (error) { console.error('[tradeLog] logSignal failed:', error.message); return null; }
+  return data;
 }
 
-/** Check every open trade for `symbol` against the latest candle's H/L and close it out if hit. */
+/**
+ * Check open trades and close any that have hit stop or target on the latest candle.
+ */
 async function checkOpenTrades(symbol, latestCandle) {
-  const { data: open, error } = await client()
+  if (!latestCandle) return;
+  const { data: trades, error } = await client()
     .from('trade_log')
     .select('*')
     .eq('symbol', symbol)
     .eq('status', 'open');
-  if (error) throw error;
 
-  const closed = [];
-  for (const trade of open || []) {
-    const hitStop = trade.direction === 'long' ? latestCandle.low <= trade.stop_price : latestCandle.high >= trade.stop_price;
-    const hitTarget = trade.direction === 'long' ? latestCandle.high >= trade.target_price : latestCandle.low <= trade.target_price;
+  if (error || !trades || !trades.length) return;
+
+  for (const trade of trades) {
+    const hitStop   = trade.direction === 'long'  ? latestCandle.low  <= trade.stop_price   : latestCandle.high >= trade.stop_price;
+    const hitTarget = trade.direction === 'long'  ? latestCandle.high >= trade.target_price : latestCandle.low  <= trade.target_price;
     if (!hitStop && !hitTarget) continue;
 
-    const exitPrice = hitStop ? trade.stop_price : trade.target_price; // conservative: stop wins if both touched same candle
+    const exitPrice  = hitStop ? trade.stop_price : trade.target_price;
     const exitReason = hitStop ? 'stop' : 'target';
-    const rawReturn = trade.direction === 'long'
+    const rawReturn  = trade.direction === 'long'
       ? ((exitPrice - trade.entry_price) / trade.entry_price) * 100
       : ((trade.entry_price - exitPrice) / trade.entry_price) * 100;
+
     const { error: updateErr } = await client()
       .from('trade_log')
-      .update({ status: 'closed', exit_price: exitPrice, exit_reason: exitReason, return_pct: parseFloat(rawReturn.toFixed(3)), closed_at: new Date().toISOString() })
+      .update({ status: 'closed', exit_price: exitPrice, exit_reason: exitReason,
+                return_pct: parseFloat(rawReturn.toFixed(3)), closed_at: new Date().toISOString() })
       .eq('id', trade.id);
-    if (updateErr) throw updateErr;
-    closed.push({ ...trade, exit_price: exitPrice, exit_reason: exitReason });
+
+    if (updateErr) console.error('[tradeLog] close failed:', updateErr.message);
+    else console.log('[tradeLog] ' + symbol + ' trade closed: ' + exitReason + ' @ ' + exitPrice + ' (' + rawReturn.toFixed(2) + '%)');
   }
-  return closed;
 }
 
-/** Quick running stats for how the live-forward signal is actually doing. */
+/**
+ * Return live forward-track stats for a symbol.
+ * Used by /stats Telegram command.
+ */
 async function getLiveStats(symbol) {
   const { data, error } = await client()
     .from('trade_log')
     .select('*')
     .eq('symbol', symbol)
     .eq('status', 'closed');
-  if (error) throw error;
-  if (!data || !data.length) return { count: 0 };
 
-  const returns = data.map(t => {
-    const raw = t.direction === 'long' ? (t.exit_price - t.entry_price) / t.entry_price : (t.entry_price - t.exit_price) / t.entry_price;
-    return raw * 100;
-  });
-  const wins = returns.filter(r => r > 0);
+  if (error || !data || !data.length) return { count: 0 };
+
+  const count   = data.length;
+  const wins    = data.filter(t => t.return_pct != null && t.return_pct > 0).length;
+  const returns = data.filter(t => t.return_pct != null).map(t => t.return_pct);
+  const avg     = returns.length ? returns.reduce((a, b) => a + b, 0) / returns.length : 0;
+
   return {
-    count: data.length,
-    winRatePct: ((wins.length / data.length) * 100).toFixed(1),
-    expectancyPct: (returns.reduce((a, b) => a + b, 0) / data.length).toFixed(3),
+    count,
+    winRatePct:    Math.round((wins / count) * 100),
+    expectancyPct: Math.round(avg * 100) / 100,
   };
 }
 
