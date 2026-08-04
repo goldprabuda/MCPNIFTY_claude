@@ -1,6 +1,5 @@
 /**
- * src/notify.js — plain-text alerts to Telegram and ntfy.sh.
- * NO parse_mode — Telegram silently drops messages with broken Markdown.
+ * src/notify.js — plain-text alerts. No Markdown parse_mode.
  */
 
 const FMT = n => n != null ? Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '—';
@@ -17,12 +16,9 @@ async function tg(text, notify = false) {
 }
 
 async function ntfy(topic, title, body, priority = 3) {
-  if (!topic) { console.warn('[notify] ntfy not configured.'); return; }
+  if (!topic) return;
   const safeTitle = (title || '').replace(/[^\x00-\x7F]/g, '').trim() || 'SMC Alert';
-  const res = await fetch('https://ntfy.sh/' + topic, {
-    method: 'POST', headers: { 'Title': safeTitle, 'Priority': String(priority) },
-    body: String(body).slice(0, 2000),
-  });
+  const res = await fetch('https://ntfy.sh/' + topic, { method: 'POST', headers: { 'Title': safeTitle, 'Priority': String(priority) }, body: String(body).slice(0, 2000) });
   if (!res.ok) console.error('[notify] ntfy failed:', await res.text());
 }
 
@@ -30,66 +26,75 @@ function buildOptionBlock(advice) {
   if (!advice) return '';
   const r = advice.recommendation, m = r && r.metrics;
   if (!r || !m) return '';
+
+  // Label: confirmed signal vs SMC direction only
+  const label = advice.signalBased
+    ? '=== ' + r.strike + ' ' + r.optionType + ' — OPTION (signal confirmed) ==='
+    : '=== ' + r.strike + ' ' + r.optionType + ' — OPTION (SMC direction: ' + (advice.smcDirection === 'up' ? 'uptrend, consider CE' : 'downtrend, consider PE') + ') ===';
+
   const lines = [
     '',
-    '=== ' + r.strike + ' ' + r.optionType + ' — ' + (advice.optionType === 'CE' ? 'CALL' : 'PUT') + ' OPTION ===',
+    label,
     'Expiry:      ' + (advice.expiry || '—') + ' (' + (advice.daysToExpiry || '?') + ' days)',
-    'Buy at:      ₹' + FMT(m.ask) + ' (ask price)',
+    'Buy at:      Rs.' + FMT(m.ask) + ' (ask price)',
     'Lot size:    ' + (advice.lotSize || '—') + ' units',
     '',
-    'Break-even:  ₹' + FMT(r.breakEven) + ' at expiry',
-    'Expected T1: ' + PCT(m.pnlAtT1Pct) + ' (₹' + FMT(m.pnlAtT1) + ')',
-    'Expected T2: ' + PCT(m.pnlAtT2Pct) + ' (₹' + FMT(m.pnlAtT2) + ')',
-    'Loss at SL:  ' + PCT(m.pnlAtSLPct) + ' (₹' + FMT(m.pnlAtSL) + ')',
+    'Break-even:  Rs.' + FMT(r.breakEven) + ' at expiry',
+    'Expected T1: ' + PCT(m.pnlAtT1Pct) + ' (Rs.' + FMT(m.pnlAtT1) + ')',
+    'Expected T2: ' + PCT(m.pnlAtT2Pct) + ' (Rs.' + FMT(m.pnlAtT2) + ')',
+    'Loss at SL:  ' + PCT(m.pnlAtSLPct) + ' (Rs.' + FMT(m.pnlAtSL) + ')',
     'Delta: ' + m.delta + '   Theta: ' + (m.theta != null ? m.theta + '/day' : '—'),
     'IV:    ' + (advice.ivStatus || '—'),
   ];
-  if (advice.thetaWarning) lines.push('Theta: ' + advice.thetaWarning);
+
+  if (advice.thetaWarning) lines.push('Theta warning: ' + advice.thetaWarning);
+
   if (advice.alternatives && advice.alternatives.length) {
     lines.push('');
     lines.push('Alternatives:');
     advice.alternatives.forEach(a => {
-      lines.push('  ' + a.strike + ' ' + a.optionType + ' ₹' + FMT(a.metrics.ask) + '  delta ' + a.metrics.delta + '  T1: ' + PCT(a.metrics.pnlAtT1Pct));
+      lines.push('  ' + a.strike + ' ' + a.optionType + ' Rs.' + FMT(a.metrics.ask) + '  delta ' + a.metrics.delta + '  T1: ' + PCT(a.metrics.pnlAtT1Pct));
     });
   }
+
+  if (!advice.signalBased) {
+    lines.push('');
+    lines.push('Note: No active signal. Suggestion based on SMC trend direction only. Use smaller size.');
+  }
+
   lines.push('');
   lines.push('(P&L estimates are approximate — actual depends on IV and holding period.)');
   return lines.join('\n');
 }
 
 async function sendTradeAlert({ symbol, mode, signal, checklist, narrative }) {
-  const dir      = signal.direction === 'long' ? 'LONG' : 'SHORT';
-  const retest   = signal.retest && signal.retest.type !== 'none' ? signal.retest.type + ' @ ₹' + FMT(signal.retest?.level) : null;
-  const dimLine  = Object.entries(signal.scores || {}).map(([k, v]) => k.slice(0,3).toUpperCase() + ' ' + v.score + '/' + v.max).join('  ');
-  const chkLine  = checklist ? 'Checklist: ' + checklist.passed + '/' + (checklist.passed + checklist.failed) + ' | clearToTrade: ' + (checklist.clearToTrade ? 'YES' : 'NO') : '';
+  const dir    = signal.direction === 'long' ? 'LONG' : 'SHORT';
+  const retest = signal.retest && signal.retest.type !== 'none' ? signal.retest.type + ' @ Rs.' + FMT(signal.retest?.level) : null;
+  const dimLine = Object.entries(signal.scores || {}).map(([k, v]) => k.slice(0,3).toUpperCase() + ' ' + v.score + '/' + v.max).join('  ');
+  const chkLine = checklist ? 'Checklist: ' + checklist.passed + '/' + (checklist.passed + checklist.failed) + ' | clearToTrade: ' + (checklist.clearToTrade ? 'YES' : 'NO') : '';
 
   const tgText = [
-    '=== ' + symbol + ' — ' + dir + ' SIGNAL ===',
-    'Score: ' + signal.scoreLabel + ' (' + signal.confidence + '%) — ' + (signal.confLabel || 'GOOD'),
+    '=== ' + symbol + ' - ' + dir + ' SIGNAL ===',
+    'Score: ' + signal.scoreLabel + ' (' + signal.confidence + '%) - ' + (signal.confLabel || 'GOOD'),
     'Candle body: ' + (signal.bodyRatio || '?') + '%',
     retest ? 'Retest: ' + retest : null,
     '',
     '--- Trade Plan ---',
-    'Entry:  ₹' + FMT(signal.entry?.low) + ' – ' + FMT(signal.entry?.high),
-    'Stop:   ₹' + FMT(signal.sl),
-    'T1:     ₹' + FMT(signal.t1) + '  (R:R ' + signal.rr + 'x)',
-    'T2:     ₹' + FMT(signal.t2),
+    'Entry:  Rs.' + FMT(signal.entry?.low) + ' - ' + FMT(signal.entry?.high),
+    'Stop:   Rs.' + FMT(signal.sl),
+    'T1:     Rs.' + FMT(signal.t1) + '  (R:R ' + signal.rr + 'x)',
+    'T2:     Rs.' + FMT(signal.t2),
     '',
     dimLine,
     chkLine,
     buildOptionBlock(signal.optionAdvice),
   ].filter(s => s !== null).join('\n');
 
-  const optShort = signal.optionAdvice
-    ? 'Option: ' + signal.optionAdvice.recommendation.strike + ' ' + signal.optionAdvice.optionType +
-      ' ₹' + FMT(signal.optionAdvice.recommendation.metrics.ask) +
-      ' | T1: ' + PCT(signal.optionAdvice.recommendation.metrics.pnlAtT1Pct)
-    : 'Score ' + signal.scoreLabel;
-
+  const advice = signal.optionAdvice;
   const ntfyBody = [
     symbol + ' ' + dir + ' ' + signal.confidence + '% | ' + (retest || 'no retest'),
-    'Entry ₹' + FMT(signal.entry?.low) + '-' + FMT(signal.entry?.high) + ' | SL ₹' + FMT(signal.sl) + ' | T1 ₹' + FMT(signal.t1) + ' (' + signal.rr + 'x)',
-    optShort,
+    'Entry Rs.' + FMT(signal.entry?.low) + '-' + FMT(signal.entry?.high) + ' | SL Rs.' + FMT(signal.sl) + ' | T1 Rs.' + FMT(signal.t1) + ' (' + signal.rr + 'x)',
+    advice ? 'Option: ' + advice.recommendation.strike + ' ' + advice.optionType + ' Rs.' + FMT(advice.recommendation.metrics.ask) + ' | T1: ' + PCT(advice.recommendation.metrics.pnlAtT1Pct) : 'Score ' + signal.scoreLabel,
   ].join('\n');
 
   const topic = process.env.NTFY_TOPIC;
@@ -97,8 +102,11 @@ async function sendTradeAlert({ symbol, mode, signal, checklist, narrative }) {
   console.log('[notify] Trade alert: ' + symbol + ' ' + signal.direction + ' score=' + signal.scoreLabel);
 }
 
-async function sendStructureDigest({ symbol, narrative }) {
-  const text = symbol + ' — Premarket\n\n' + (narrative || 'No analysis available.');
+// Premarket digest — includes option suggestion even without active signal
+async function sendStructureDigest({ symbol, narrative, signal }) {
+  const advice = signal && signal.optionAdvice;
+  const optBlock = advice ? buildOptionBlock(advice) : '';
+  const text = symbol + ' - Premarket\n\n' + (narrative || 'No analysis available.') + optBlock;
   await tg(text, false);
   console.log('[notify] Digest: ' + symbol);
 }
