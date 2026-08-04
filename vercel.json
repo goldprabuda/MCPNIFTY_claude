@@ -8,9 +8,9 @@
     "api/dashboard.js":        { "maxDuration": 10 }
   },
   "routes": [
-    { "src": "/dashboard",  "dest": "/api/dashboard" },
-    { "src": "/api/(.*)",   "dest": "/api/$1" },
-    { "src": "/(.*)",       "dest": "/api/health" }
-  ],
-  "env": { "NODE_ENV": "production" }
+    { "handle": "filesystem" },
+    { "src": "/dashboard",  "dest": "/api/dashboard"  },
+    { "src": "/api/(.*)",   "dest": "/api/$1"         },
+    { "src": "/(.*)",       "dest": "/api/health"     }
+  ]
 }
