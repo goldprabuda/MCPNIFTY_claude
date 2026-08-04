@@ -187,11 +187,15 @@ function buildOptionCard(advice) {
   var dLabel = d >= 0.55 ? 'ATM — good delta' : d >= 0.40 ? 'near-ATM — balanced' : 'OTM — higher risk';
   var dColor = d >= 0.40 ? 'var(--gr)' : 'var(--am)';
 
-  var h = '<div class="card"><div class="ct">Option Suggestion — ' + optLabel + '</div>';
+  var signalLabel = advice.signalBased ? 'SIGNAL CONFIRMED' : 'SMC DIRECTION (no active signal)';
+  var h = '<div class="card"><div class="ct">Option Suggestion: ' + optLabel + ' &mdash; ' + signalLabel + '</div>';
   h += '<div style="background:var(--s2);border-radius:8px;padding:14px;margin-bottom:10px">';
   h += '<div style="font-size:10px;color:var(--mu);margin-bottom:6px">RECOMMENDED STRIKE</div>';
   h += '<div style="font-size:20px;font-weight:700;color:' + dirColor + ';font-family:monospace">' + esc(String(r.strike)) + ' ' + esc(advice.optionType) + '</div>';
   h += '<div style="font-size:11px;color:var(--mu);margin-top:2px">' + esc(advice.expiry || '—') + ' (' + (advice.daysToExpiry || '?') + ' days) &nbsp;|&nbsp; Lot: ' + (advice.lotSize || '—') + ' units</div></div>';
+  if (!advice.signalBased) {
+    h += '<div style="font-size:11px;padding:7px 10px;border-radius:5px;background:rgba(245,158,11,.07);border-left:2px solid var(--am);margin-bottom:10px;color:var(--am)">No active signal &mdash; suggestion based on SMC trend direction only. Consider smaller size until signal confirms.</div>';
+  }
 
   h += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px">';
   h += optCell('Buy at (ask)', '&#8377;' + fmt(m.ask), 'var(--bl)');
