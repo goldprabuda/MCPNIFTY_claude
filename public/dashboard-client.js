@@ -27,6 +27,137 @@ function pctWidth(val, low, high) {
   var range = high - low || 1;
   return Math.max(5, Math.min(95, ((val - low) / range) * 100)).toFixed(0);
 }
+function fmtN(n) {
+  if (n == null) return '—';
+  return Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+}
+function fmtPct(n) {
+  if (n == null) return '—';
+  return (n > 0 ? '+' : '') + n.toFixed(1) + '%';
+}
+function fmtPnl(pct, abs) {
+  var sign = pct >= 0 ? 'green' : 'red';
+  return '<span style="color:var(--' + sign + ')">' + fmtPct(pct) + '  &#8377;' + fmtN(abs) + '</span>';
+}
+
+function buildOptionCard(advice) {
+  if (!advice) return '';
+
+  var r   = advice.recommendation;
+  var m   = r ? r.metrics : null;
+  var alt = advice.alternatives || [];
+
+  if (!r || !m) return '';
+
+  var optLabel = advice.optionType === 'CE' ? 'CALL (CE)' : 'PUT (PE)';
+  var dirColor = advice.optionType === 'CE' ? 'var(--gr)' : 'var(--rd)';
+
+  // Delta quality label
+  var d = m.absDelta;
+  var dLabel = d >= 0.55 ? 'ATM — good delta' : d >= 0.40 ? 'near-ATM — balanced' : 'OTM — higher risk';
+  var dColor = d >= 0.40 ? 'var(--gr)' : 'var(--am)';
+
+  var html = '<div class="card">';
+  html += '<div class="ct">Option Suggestion — ' + optLabel + '</div>';
+
+  // Recommended option header
+  html += '<div style="background:var(--s2);border-radius:8px;padding:14px;margin-bottom:10px">';
+  html += '<div style="font-size:10px;color:var(--mu);margin-bottom:6px">RECOMMENDED STRIKE</div>';
+  html += '<div style="font-size:20px;font-weight:700;color:' + dirColor + ';font-family:monospace">';
+  html += esc(String(r.strike)) + ' ' + esc(advice.optionType) + '</div>';
+  html += '<div style="font-size:11px;color:var(--mu);margin-top:2px">';
+  html += esc(advice.expiry || '—') + ' (' + (advice.daysToExpiry || '?') + ' days) &nbsp;|&nbsp; Lot: ' + (advice.lotSize || '—') + ' units</div>';
+  html += '</div>';
+
+  // Key metrics grid
+  html += '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px">';
+  html += optMetricCell('Buy at (ask)', '&#8377;' + fmtN(m.ask), 'blue');
+  html += optMetricCell('Break-even', '&#8377;' + fmtN(r.breakEven), 'amber');
+  html += optMetricCell('Delta', String(m.delta) + ' — ' + esc(dLabel), dColor === 'var(--gr)' ? 'green' : 'amber');
+  html += optMetricCell('Theta (daily loss)', m.theta != null ? '-&#8377;' + fmtN(Math.abs(m.theta)) + '/day' : '—', 'red');
+  html += '</div>';
+
+  // P&L table
+  html += '<div class="ct" style="margin-top:12px">Expected P&amp;L (approximate)</div>';
+  html += '<div style="display:flex;flex-direction:column;gap:4px;margin-bottom:12px">';
+  html += pnlRow('At Target 1 (&#8377;' + fmtN(advice.signal && advice.signal.t1) + ')',  m.pnlAtT1Pct, m.pnlAtT1);
+  html += pnlRow('At Target 2 (&#8377;' + fmtN(advice.signal && advice.signal.t2) + ')',  m.pnlAtT2Pct, m.pnlAtT2);
+  html += pnlRow('At Stop loss (&#8377;' + fmtN(advice.signal && advice.signal.sl) + ')', m.pnlAtSLPct, m.pnlAtSL);
+  html += '</div>';
+
+  // IV status
+  html += '<div style="font-size:11px;padding:7px 10px;border-radius:5px;background:var(--s2);margin-bottom:8px">';
+  html += '<span style="color:var(--mu)">IV: </span>';
+  var ivColor = (advice.ivStatus || '').includes('ELEVATED') ? 'var(--rd)' : 'var(--gr)';
+  html += '<span style="color:' + ivColor + '">' + esc(advice.ivStatus || 'unknown') + '</span>';
+  html += '</div>';
+
+  if (advice.thetaWarning) {
+    html += '<div style="font-size:11px;padding:7px 10px;border-radius:5px;background:rgba(239,68,68,.07);';
+    html += 'border-left:2px solid var(--rd);margin-bottom:8px;color:var(--am)">';
+    html += 'Theta warning: ' + esc(advice.thetaWarning) + '</div>';
+  }
+
+  // Alternatives comparison
+  if (alt.length) {
+    html += '<div class="ct" style="margin-top:12px">Strike comparison</div>';
+    html += '<table style="width:100%;border-collapse:collapse;font-size:11px;font-family:monospace">';
+    html += '<tr style="color:var(--mu);font-size:9px;letter-spacing:1px">';
+    html += '<th style="text-align:left;padding:4px 6px">Strike</th>';
+    html += '<th style="text-align:right;padding:4px 6px">Ask</th>';
+    html += '<th style="text-align:right;padding:4px 6px">Delta</th>';
+    html += '<th style="text-align:right;padding:4px 6px">T1 gain</th>';
+    html += '<th style="text-align:right;padding:4px 6px">Break-even</th>';
+    html += '</tr>';
+
+    // Recommended row
+    html += '<tr style="background:rgba(59,130,246,.08);border-radius:4px">';
+    html += '<td style="padding:6px;font-weight:700;color:var(--bl)">' + esc(String(r.strike)) + ' ' + esc(advice.optionType) + ' &#9733;</td>';
+    html += '<td style="text-align:right;padding:6px;color:var(--tx)">&#8377;' + fmtN(m.ask) + '</td>';
+    html += '<td style="text-align:right;padding:6px;color:var(--cy)">' + m.delta + '</td>';
+    html += '<td style="text-align:right;padding:6px;color:var(--gr)">' + fmtPct(m.pnlAtT1Pct) + '</td>';
+    html += '<td style="text-align:right;padding:6px;color:var(--mu)">&#8377;' + fmtN(r.breakEven) + '</td>';
+    html += '</tr>';
+
+    alt.forEach(function(a) {
+      var am = a.metrics;
+      html += '<tr style="border-top:1px solid var(--bd)">';
+      html += '<td style="padding:6px;color:var(--mu)">' + esc(String(a.strike)) + ' ' + esc(a.optionType) + '</td>';
+      html += '<td style="text-align:right;padding:6px;color:var(--tx)">&#8377;' + fmtN(am.ask) + '</td>';
+      html += '<td style="text-align:right;padding:6px;color:var(--mu)">' + am.delta + '</td>';
+      html += '<td style="text-align:right;padding:6px;color:var(--mu)">' + fmtPct(am.pnlAtT1Pct) + '</td>';
+      html += '<td style="text-align:right;padding:6px;color:var(--mu)">&#8377;' + fmtN(a.breakEven) + '</td>';
+      html += '</tr>';
+    });
+    html += '</table>';
+  }
+
+  html += '<div style="font-size:10px;color:var(--mu);margin-top:10px;line-height:1.5">';
+  html += esc(advice.disclaimer || '') + '</div>';
+
+  html += '</div>'; // end card
+  return html;
+}
+
+function optMetricCell(label, val, colorKey) {
+  var colors = { blue: 'var(--bl)', green: 'var(--gr)', red: 'var(--rd)', amber: 'var(--am)', muted: 'var(--mu)' };
+  var c = colors[colorKey] || 'var(--tx)';
+  return '<div style="background:var(--s2);border-radius:6px;padding:10px 12px">' +
+    '<div style="font-size:10px;color:var(--mu);margin-bottom:4px">' + label + '</div>' +
+    '<div style="font-family:monospace;font-size:15px;font-weight:700;color:' + c + '">' + val + '</div>' +
+    '</div>';
+}
+
+function pnlRow(label, pct, abs) {
+  var positive = pct >= 0;
+  var c = positive ? 'var(--gr)' : 'var(--rd)';
+  return '<div style="display:flex;justify-content:space-between;padding:6px 10px;' +
+    'background:var(--s2);border-radius:4px">' +
+    '<span style="color:var(--mu)">' + label + '</span>' +
+    '<span style="font-family:monospace;font-weight:600;color:' + c + '">' +
+    fmtPct(pct) + '  &#8377;' + fmtN(abs) +
+    '</span></div>';
+}
 
 // ── Clock ──────────────────────────────────────────────────────────────────
 
@@ -219,6 +350,7 @@ function buildPage() {
 
   // Narrative
   var narHtml = '';
+  var optHtml = buildOptionCard(sig.optionAdvice);
   if (scrip.narrative) {
     narHtml = '<div class="card"><div class="ct">AI Analysis</div>';
     narHtml += '<div class="narrative">' + esc(scrip.narrative).replace(/\n/g, '<br>') + '</div></div>';
@@ -298,7 +430,7 @@ function buildPage() {
 
   main.innerHTML =
     '<div class="page">' +
-    '<div class="col">' + sigHtml + narHtml + '</div>' +
+    '<div class="col">' + sigHtml + optHtml + narHtml + '</div>' +
     rightCol +
     '</div>';
 }
