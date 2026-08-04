@@ -1,73 +1,124 @@
 /**
- * notify.js — send alerts to Telegram and ntfy.sh.
+ * src/notify.js — alert delivery to Telegram and ntfy.sh
  *
- * Three distinct channels (never mix them — each has a different urgency):
- *   sendTradeAlert  — a primary-signal or meaningful checklist change. High priority.
- *   sendStructureDigest — a routine structure read with no primary signal. Low priority.
- *   sendHealthAlert — pipeline failures, token expiry, circuit-breaker trips.
- *                     Goes to a SEPARATE ntfy topic so it can't get buried under trade noise.
- *
- * Requires env vars:
- *   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
- *   NTFY_TOPIC          (trade alerts)
- *   NTFY_HEALTH_TOPIC   (pipeline health — different topic, different ntfy subscription)
+ * Three alert types:
+ *   sendTradeAlert      — signal fired (high-priority push on both channels)
+ *   sendStructureDigest — premarket structural read (Telegram only, no push)
+ *   sendHealthAlert     — pipeline health / token expiry (ntfy health topic, urgent)
  */
 
-// ntfy chokes on non-ASCII in headers (learned the hard way on the gold pipeline)
-function asciiOnly(s) { return String(s).replace(/[^\x00-\x7F]/g, ''); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function postTelegram(text) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
+// ── Telegram ──────────────────────────────────────────────────────────────────
+
+async function tg(text, priority = false) {
+  const token  = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
-  if (!token || !chatId) { console.warn('Telegram not configured, skipping.'); return; }
+  if (!token || !chatId) { console.warn('[notify] Telegram not configured, skipping.'); return; }
+
   const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: 'POST',
+    method:  'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+    body:    JSON.stringify({
+      chat_id:                chatId,
+      text,
+      parse_mode:             'Markdown',
+      disable_notification:   !priority,
+      disable_web_page_preview: true,
+    }),
   });
-  if (!res.ok) console.error('Telegram send failed:', await res.text());
+  if (!res.ok) console.error('[notify] Telegram send failed:', await res.text());
 }
 
-async function postNtfy(topic, title, body, priority = 3) {
-  if (!topic) { console.warn('ntfy topic not configured, skipping.'); return; }
+// ── ntfy ─────────────────────────────────────────────────────────────────────
+
+async function ntfy(topic, title, body, priority = 3) {
+  if (!topic) { console.warn('[notify] ntfy topic not configured, skipping.'); return; }
+  // ntfy chokes on non-ASCII in headers — strip emoji from title header only
+  const safeTitle = (title || '').replace(/[^\x00-\x7F]/g, '').trim();
   const res = await fetch(`https://ntfy.sh/${topic}`, {
-    method: 'POST',
-    headers: { 'Title': asciiOnly(title), 'Priority': String(priority) },
+    method:  'POST',
+    headers: { 'Title': safeTitle, 'Priority': String(priority) },
     body,
   });
-  if (!res.ok) console.error('ntfy send failed:', await res.text());
+  if (!res.ok) console.error('[notify] ntfy send failed:', await res.text());
 }
 
-/** HIGH PRIORITY — primary signal fired or meaningful checklist change. */
-async function sendTradeAlert({ symbol, mode, narrative, direction }) {
-  const emoji = direction === 'long' ? 'LONG' : direction === 'short' ? 'SHORT' : 'SIGNAL';
-  const title = `${symbol} ${emoji} [${mode}]`;
-  const body = `${title}\n\n${narrative}`;
+// ── Formatters ───────────────────────────────────────────────────────────────
+
+const FMT = n => n != null ? Number(n).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 }) : '—';
+
+function formatTradeAlert({ symbol, mode, signal, checklist }) {
+  const dir        = signal.direction === 'long' ? '🟢 LONG' : '🔴 SHORT';
+  const confBadge  = signal.confLabel === 'VERY HIGH' ? '🔥' : signal.confLabel === 'HIGH' ? '✅' : '📊';
+  const retest     = signal.retest?.type !== 'none' ? signal.retest.type : 'no retest';
+  const retestLvl  = signal.retest?.level ? ` @ ₹${FMT(signal.retest.level)}` : '';
+
+  // Score bar: filled squares for each point
+  const dimScores  = Object.entries(signal.scores || {});
+  const scoreLine  = dimScores.map(([k, v]) =>
+    v.score === v.max ? `${k[0].toUpperCase()}✓` : v.score > 0 ? `${k[0].toUpperCase()}~` : `${k[0].toUpperCase()}✗`
+  ).join(' · ');
+
+  const chkLine = checklist
+    ? `Checklist: ${checklist.passed}/${checklist.passed + checklist.failed} · ${checklist.clearToTrade ? 'CLEAR ✅' : 'NOT CLEAR ⚠'}`
+    : '';
+
+  // Telegram (full detail, Markdown)
+  const tgMsg = [
+    `*${symbol} — ${dir} SIGNAL*`,
+    `${confBadge} Score *${signal.scoreLabel}* (${signal.confidence}%) · Body *${signal.bodyRatio}%*`,
+    `Retest: *${retest}*${retestLvl}`,
+    ``,
+    `📊 *Trade Plan*`,
+    `Entry:  ₹${FMT(signal.entry?.low)} – ${FMT(signal.entry?.high)}`,
+    `Stop:   ₹${FMT(signal.sl)}`,
+    `T1:     ₹${FMT(signal.t1)}  *(R:R ${signal.rr}×)*`,
+    `T2:     ₹${FMT(signal.t2)}`,
+    ``,
+    `${scoreLine}`,
+    chkLine,
+  ].filter(Boolean).join('\n');
+
+  // ntfy (compact, plain text)
+  const ntfyBody = [
+    `${symbol} ${signal.direction?.toUpperCase()} ${signal.confidence}% | ${retest}${retestLvl}`,
+    `Entry ₹${FMT(signal.entry?.low)}-${FMT(signal.entry?.high)} | SL ₹${FMT(signal.sl)} | T1 ₹${FMT(signal.t1)} (${signal.rr}×)`,
+    `Score ${signal.scoreLabel} | ${scoreLine}`,
+  ].join('\n');
+
+  return { tgMsg, ntfyBody };
+}
+
+function formatDigest({ symbol, narrative }) {
+  return `*${symbol} — Premarket*\n\n${narrative || 'No narrative available.'}`;
+}
+
+// ── Public functions ──────────────────────────────────────────────────────────
+
+async function sendTradeAlert({ symbol, mode, signal, checklist, narrative }) {
+  const { tgMsg, ntfyBody } = formatTradeAlert({ symbol, mode, signal, checklist });
+  const topic = process.env.NTFY_TOPIC;
   await Promise.all([
-    postTelegram(body),
-    postNtfy(process.env.NTFY_TOPIC, title, narrative, 4), // priority 4 = high
+    tg(tgMsg, true),
+    ntfy(topic, `${symbol} ${signal.direction?.toUpperCase()} SIGNAL`, ntfyBody, 4),
+  ]);
+  console.log(`[notify] Trade alert sent: ${symbol} ${signal.direction} score=${signal.scoreLabel}`);
+}
+
+async function sendStructureDigest({ symbol, narrative }) {
+  const msg = formatDigest({ symbol, narrative });
+  await tg(msg, false);  // no push sound for premarket digest
+  console.log(`[notify] Digest sent: ${symbol}`);
+}
+
+async function sendHealthAlert(text) {
+  const healthTopic = process.env.NTFY_HEALTH_TOPIC || process.env.NTFY_TOPIC;
+  const safeText    = (text || '').replace(/[^\x00-\x7F]/g, '').trim();
+  await Promise.all([
+    tg(`⚠ *Health Alert*\n${text}`, true),
+    ntfy(healthTopic, 'SMC Bot Health Alert', safeText, 5),
   ]);
 }
 
-/** LOW PRIORITY — routine structure read, no actionable signal. Telegram only,
- * no push notification — you can read it in the chat at your own pace. */
-async function sendStructureDigest({ symbol, mode, narrative }) {
-  const body = `[digest] ${symbol} ${mode}\n\n${narrative}`;
-  await postTelegram(body);
-  // no ntfy push — deliberate. A push notification that says "nothing fired"
-  // trains you to ignore pushes, which defeats the purpose of the signal channel.
-}
-
-/** PIPELINE HEALTH — failures, expired tokens, circuit-breaker trips.
- * Goes to NTFY_HEALTH_TOPIC so it can't get mixed with trade alerts.
- * You want to be woken up by this even if you've muted trade notifications. */
-async function sendHealthAlert(message) {
-  const title = 'SMC Bot - Pipeline Alert';
-  console.error('[HEALTH]', message);
-  await Promise.all([
-    postTelegram(`PIPELINE ALERT\n\n${message}`),
-    postNtfy(process.env.NTFY_HEALTH_TOPIC || process.env.NTFY_TOPIC, title, message, 5), // priority 5 = urgent
-  ]);
-}
-
-module.exports = { sendTradeAlert, sendStructureDigest, sendHealthAlert, postTelegram };
+module.exports = { sendTradeAlert, sendStructureDigest, sendHealthAlert };
