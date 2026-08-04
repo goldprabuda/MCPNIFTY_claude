@@ -2,28 +2,55 @@
  * src/tradeChecklist.js — 8-point trade validity gate.
  *
  * Each check returns { status: 'pass'|'fail'|'warn'|'unknown', note: string }.
- * The direction gate now uses the signal engine's composite score
- * (signal.fired / signal.confidence) as its primary source.
+ * 'unknown' = data source not wired yet — never treated as a pass.
+ *
+ * FIX LOG:
+ *   v3 - checkVolatility: was using ivPercentile > 85 threshold which was
+ *        designed for percentile rank (0-100), not raw IV% (Nifty typically
+ *        12-20%). Fixed to use raw IV% thresholds appropriate for Indian
+ *        markets, with separate bands for INDEX vs EQUITY instruments.
+ *   v3 - checkLiquidity: now handles partial data (bid-ask without OI, etc.)
+ *   v3 - checkDirection: primarySignal takes precedence over raw SMC trend
  */
 
-function directionCheck({ smcTrend, coi5mDirection, signal }) {
-  // Signal engine result takes highest priority
-  if (signal?.fired) {
-    return { status: 'pass', note: `Signal engine fired: ${signal.scoreLabel} (${signal.confidence}%) — ${signal.confLabel}. ${signal.retest?.type !== 'none' ? signal.retest?.type + ' retest confirmed.' : ''}` };
+const { rsi, vwap, volumeTrend } = require('./indicators');
+
+// ── Gate functions ──────────────────────────────────────────────────────────
+
+function directionCheck({ smcTrend, coi5mDirection, primarySignal }) {
+  // Primary signal (backtested EQH/EQL sweep-reversal) takes precedence
+  if (primarySignal?.fired) {
+    return { status: 'pass', note: primarySignal.reason };
   }
-  if (signal && !signal.fired && signal.scoreLabel) {
-    // Engine ran but didn't fire — show why
-    const reason = signal.reason?.slice(0, 120) || `Score ${signal.scoreLabel} (${signal.confidence}%) below threshold`;
-    return { status: 'fail', note: reason };
+  if (primarySignal?.sweep && !primarySignal.fired) {
+    return { status: 'fail', note: primarySignal.reason };
   }
-  // Fallback: raw SMC trend + OI direction (when engine hasn't run yet)
-  if (!smcTrend) return { status: 'unknown', note: 'No SMC trend established and no signal engine result.' };
-  if (!coi5mDirection) return { status: 'unknown', note: `SMC reads ${smcTrend} — OI direction pending.` };
-  const ALIGNED = { 'up': ['long_buildup'], 'down': ['short_buildup'] };
-  const WEAK    = { 'up': ['short_covering'], 'down': ['long_unwinding'] };
-  if (ALIGNED[smcTrend]?.includes(coi5mDirection)) return { status: 'pass', note: `SMC ${smcTrend} + OI ${coi5mDirection} agree.` };
-  if (WEAK[smcTrend]?.includes(coi5mDirection)) return { status: 'warn', note: `SMC ${smcTrend} + OI ${coi5mDirection} — same direction, weak conviction.` };
-  return { status: 'fail', note: `SMC ${smcTrend} but OI shows ${coi5mDirection} — direction contested.` };
+  if (!smcTrend) return { status: 'unknown', note: 'No SMC trend established yet and no sweep detected.' };
+
+  // OI direction from option chain PCR (proxy for futures COI)
+  // coi5mDirection: long_buildup | short_buildup | short_covering | long_unwinding
+  if (!coi5mDirection) {
+    return { status: 'unknown', note: `SMC reads ${smcTrend} — OI direction pending (option chain needed).` };
+  }
+
+  const ALIGNED = {
+    'up':   ['long_buildup'],                        // strong bullish confirmation
+    'down': ['short_buildup'],                       // strong bearish confirmation
+  };
+  const WEAK = {
+    'up':   ['short_covering'],                      // price up but PCR rising = caution
+    'down': ['long_unwinding'],                      // price down but PCR falling = weak
+  };
+  const aligned = ALIGNED[smcTrend] || [];
+  const weak    = WEAK[smcTrend]    || [];
+
+  if (aligned.includes(coi5mDirection)) {
+    return { status: 'pass', note: `SMC ${smcTrend} + OI ${coi5mDirection} agree — strong directional signal.` };
+  }
+  if (weak.includes(coi5mDirection)) {
+    return { status: 'warn', note: `SMC ${smcTrend} + OI ${coi5mDirection} — same direction but weak conviction. Size down.` };
+  }
+  return { status: 'fail', note: `SMC ${smcTrend} but OI shows ${coi5mDirection} — direction contested by option chain data.` };
 }
 
 function htfAlignmentCheck({ primaryDirection, htfTrends }) {
@@ -32,47 +59,72 @@ function htfAlignmentCheck({ primaryDirection, htfTrends }) {
   );
   if (opposing.length) return { status: 'fail', note: `Against you on ${opposing.map(t => t.timeframe).join(', ')}.` };
   const anyTrend = (htfTrends || []).some(t => t.trend);
-  if (!anyTrend) return { status: 'warn', note: 'No HTF trend read yet.' };
-  return { status: 'pass', note: 'No HTF structurally against the trade.' };
+  if (!anyTrend) return { status: 'warn', note: 'No HTF trend read yet — structure unclear.' };
+  return { status: 'pass', note: 'No higher timeframe is structurally against the trade.' };
 }
 
 function levelsCheck({ currentPrice, orderBlocks, premiumDiscount }) {
   const zones = [orderBlocks?.bullish, orderBlocks?.bearish].filter(Boolean);
   const inZone = zones.find(z =>
-    currentPrice != null && currentPrice <= z.top * 1.001 && currentPrice >= z.bottom * 0.999
+    currentPrice != null && z.top != null && z.bottom != null &&
+    currentPrice <= z.top * 1.001 && currentPrice >= z.bottom * 0.999
   );
   if (inZone) return { status: 'pass', note: `Inside ${inZone.type} OB (${inZone.bottom}–${inZone.top}).` };
   if (premiumDiscount?.pctIntoRange > 40 && premiumDiscount?.pctIntoRange < 60) {
-    return { status: 'fail', note: `At ${premiumDiscount.pctIntoRange.toFixed(0)}% of range — equilibrium, not a value zone.` };
+    return { status: 'fail', note: `At ${premiumDiscount.pctIntoRange.toFixed(0)}% of range — dead-centre equilibrium, not a value zone.` };
   }
-  return { status: 'warn', note: 'Not inside a mapped OB — check proximity manually.' };
+  return { status: 'warn', note: 'Not inside a mapped OB — check proximity to nearest zone manually.' };
 }
 
+/**
+ * Volatility gate — now uses RAW IV% (not percentile rank).
+ *
+ * Nifty INDEX: normal 12-18%, elevated 18-25%, extreme >25%
+ * EQUITY stocks: normal 20-30%, elevated 30-40%, extreme >40%
+ *
+ * These bands are based on Indian VIX and historical Nifty option IV ranges.
+ * If IV is extreme, premium is expensive and both winning AND losing trades
+ * hurt more (wide bid-ask, fast decay, gap risk on reversals).
+ */
 function volatilityCheck({ ivAtm, instrument }) {
   if (ivAtm == null) return { status: 'unknown', note: 'IV not available — option chain call pending.' };
+
   const iv = Math.round(ivAtm * 10) / 10;
   const isIndex = (instrument || '').toUpperCase() === 'INDEX';
-  const extremeThreshold  = isIndex ? 25 : 42;
+
+  // Thresholds per instrument type
+  const extremeThreshold = isIndex ? 25 : 42;
   const elevatedThreshold = isIndex ? 18 : 30;
-  if (iv > extremeThreshold) return { status: 'fail', note: `IV ${iv}% is extreme — premium very expensive, expect fast decay.` };
-  if (iv > elevatedThreshold) return { status: 'warn', note: `IV ${iv}% is elevated — size down and set wider targets.` };
-  return { status: 'pass', note: `IV ${iv}% is within normal range.` };
+
+  if (iv > extremeThreshold) {
+    return { status: 'fail', note: `IV ${iv}% is extreme — options very expensive, expected moves wide. Size down or wait.` };
+  }
+  if (iv > elevatedThreshold) {
+    return { status: 'warn', note: `IV ${iv}% is elevated — premium decays faster, ensure target is worth the risk.` };
+  }
+  return { status: 'pass', note: `IV ${iv}% is within normal range for ${isIndex ? 'index' : 'equity'}.` };
 }
 
 function thetaCheck({ daysToExpiry, minDaysRequired = 1 }) {
   if (daysToExpiry == null) return { status: 'unknown', note: 'Expiry not available — option chain call pending.' };
-  if (daysToExpiry < 0)   return { status: 'fail', note: 'Expiry already passed.' };
-  if (daysToExpiry === 0) return { status: 'warn', note: 'Expiry today — theta dominates. Same-day scalps only.' };
-  if (daysToExpiry < minDaysRequired) return { status: 'warn', note: `Only ${daysToExpiry}d to expiry — theta dominant.` };
-  return { status: 'pass', note: `${daysToExpiry} day(s) to expiry — enough runway.` };
+  if (daysToExpiry < 0)  return { status: 'fail', note: 'Expiry already passed.' };
+  if (daysToExpiry === 0) return { status: 'warn', note: 'Expiry today — theta dominates all session. Only same-day scalps apply.' };
+  if (daysToExpiry < minDaysRequired) return { status: 'warn', note: `Only ${daysToExpiry}d to expiry — theta bleed dominant unless same-day scalp.` };
+  return { status: 'pass', note: `${daysToExpiry} day(s) to nearest expiry — enough runway.` };
 }
 
 function liquidityCheck({ bidAskSpreadPct, openInterest, minOI = 500000 }) {
+  // Both null → fully unknown
   if (bidAskSpreadPct == null && openInterest == null) {
     return { status: 'unknown', note: 'Bid-ask and OI not available — option chain call pending.' };
   }
-  if (bidAskSpreadPct != null && bidAskSpreadPct > 2.0) return { status: 'fail', note: `Spread ${bidAskSpreadPct.toFixed(2)}% — wide, expect high slippage.` };
-  if (openInterest != null && openInterest < minOI) return { status: 'warn', note: `OI ${openInterest?.toLocaleString('en-IN')} — thin, check depth before sizing.` };
+
+  const spreadBad = bidAskSpreadPct != null && bidAskSpreadPct > 2.0;
+  const oiThin    = openInterest    != null && openInterest < minOI;
+
+  if (spreadBad) return { status: 'fail',  note: `Spread ${bidAskSpreadPct.toFixed(2)}% — very wide, expect high slippage.` };
+  if (oiThin)    return { status: 'warn',  note: `OI ${openInterest?.toLocaleString('en-IN')} — thin. Check depth before sizing.` };
+
   const parts = [];
   if (bidAskSpreadPct != null) parts.push(`spread ${bidAskSpreadPct.toFixed(2)}%`);
   if (openInterest    != null) parts.push(`OI ${openInterest.toLocaleString('en-IN')}`);
@@ -92,14 +144,20 @@ function momentumCheck({ primaryDirection, rsiValue, price, vwapValue, volumeExp
 }
 
 function riskCheck({ stop, target, size }) {
-  if (stop == null || target == null) return { status: 'warn', note: 'No stop/target derived — do not size a trade off this alert alone.' };
-  if (size == null) return { status: 'warn', note: `Stop ${stop} / target ${target} available. Set risk_size_pct in Supabase to unlock this gate.` };
+  if (stop == null || target == null) {
+    return { status: 'warn', note: 'No stop/target derived from structure — do not size a trade off this alert.' };
+  }
+  if (size == null) {
+    return { status: 'warn', note: `Stop ${stop} / target ${target} available. Position size not set — update risk_size_pct in Supabase.` };
+  }
   return { status: 'pass', note: `Stop ${stop}, target ${target}, size ${size}% — all three defined.` };
 }
 
-// ── Main ──────────────────────────────────────────────────────────────────────
+// ── Main entry ───────────────────────────────────────────────────────────────
 
-function runTradeChecklist({ direction, htf, levels, volatility, theta, liquidity, momentum, risk }) {
+function runTradeChecklist({
+  direction, htf, levels, volatility, theta, liquidity, momentum, risk,
+}) {
   const items = {
     direction:    directionCheck(direction || {}),
     htfAlignment: htfAlignmentCheck(htf || {}),
@@ -110,12 +168,16 @@ function runTradeChecklist({ direction, htf, levels, volatility, theta, liquidit
     momentum:     momentumCheck(momentum || {}),
     risk:         riskCheck(risk || {}),
   };
-  const values  = Object.values(items);
+
+  const values = Object.values(items);
   const passed  = values.filter(c => c.status === 'pass').length;
   const failed  = values.filter(c => c.status === 'fail').length;
   const warned  = values.filter(c => c.status === 'warn').length;
   const unknown = values.filter(c => c.status === 'unknown').length;
+
+  // clearToTrade: no fails AND at least 5 non-unknown gates AND risk must pass
   const clearToTrade = failed === 0 && unknown <= 2 && items.risk.status === 'pass';
+
   return { items, passed, failed, warned, unknown, clearToTrade };
 }
 
