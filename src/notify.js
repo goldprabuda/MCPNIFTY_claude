@@ -44,33 +44,99 @@ async function ntfy(topic, title, body, priority = 3) {
 // ── Formatters ───────────────────────────────────────────────────────────────
 
 function buildTradeAlertText({ symbol, signal, checklist }) {
-  const dir = signal.direction?.toUpperCase() || '?';
-  const retestLabel = signal.retest?.type && signal.retest.type !== 'none'
-    ? `${signal.retest.type} @ ${FMT(signal.retest.level)}`
-    : 'no retest pattern';
+  const FMT = n => n != null ? Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '—';
+const PCT  = n => n != null ? (n > 0 ? '+' : '') + n.toFixed(1) + '%' : '—';
 
-  const dimLine = Object.entries(signal.scores || {})
-    .map(([k, v]) => `${k.slice(0,3).toUpperCase()} ${v.score}/${v.max}`)
-    .join('  ');
+function buildOptionAdviceText(advice) {
+  if (!advice) return '';
+  const r   = advice.recommendation;
+  const m   = r.metrics;
+  const alt = advice.alternatives;
 
-  const chkLine = checklist
-    ? `Checklist: ${checklist.passed}/${checklist.passed + checklist.failed} pass | clearToTrade: ${checklist.clearToTrade ? 'YES' : 'NO'}`
+  const lines = [
+    '',
+    '=== ' + r.strike + ' ' + r.optionType + ' — ' + (advice.optionType === 'CE' ? 'CALL' : 'PUT') + ' OPTION ===',
+    'Expiry:      ' + advice.expiry + ' (' + (advice.daysToExpiry || '?') + ' days)',
+    'Buy at:      ₹' + FMT(m.ask) + ' (ask price)',
+    'Lot size:    ' + advice.lotSize + ' units',
+    '',
+    'Break-even:  ₹' + FMT(r.breakEven) + ' at expiry',
+    'Expected at T1: ' + PCT(m.pnlAtT1Pct) + ' (₹' + FMT(m.pnlAtT1) + ')',
+    'Expected at T2: ' + PCT(m.pnlAtT2Pct) + ' (₹' + FMT(m.pnlAtT2) + ')',
+    'Loss at SL:  ' + PCT(m.pnlAtSLPct) + ' (₹' + FMT(m.pnlAtSL) + ')',
+    '',
+    'Delta: ' + m.delta + '   Theta: ' + (m.theta != null ? m.theta + '/day' : '—'),
+    'IV:    ' + advice.ivStatus,
+  ];
+
+  if (advice.thetaWarning) {
+    lines.push('Theta warn: ' + advice.thetaWarning);
+  }
+
+  if (alt && alt.length) {
+    lines.push('');
+    lines.push('Alternatives:');
+    alt.forEach(function(a) {
+      lines.push(
+        '  ' + a.strike + ' ' + a.optionType +
+        ' ₹' + FMT(a.metrics.ask) +
+        '  delta ' + a.metrics.delta +
+        '  T1: ' + PCT(a.metrics.pnlAtT1Pct)
+      );
+    });
+  }
+
+  lines.push('');
+  lines.push('(P&L estimates are approximate. Actual depends on IV and holding period.)');
+  return lines.join('\n');
+}
+
+// Updated sendTradeAlert — drop this into notify.js
+async function sendTradeAlert({ symbol, mode, signal, checklist, narrative, optionAdvice }) {
+  const dir       = signal.direction === 'long' ? 'LONG' : 'SHORT';
+  const retestType = signal.retest && signal.retest.type !== 'none' ? signal.retest.type : null;
+  const dimLine   = Object.entries(signal.scores || {})
+    .map(([k, v]) => k.slice(0,3).toUpperCase() + ' ' + v.score + '/' + v.max).join('  ');
+  const chkLine   = checklist
+    ? 'Checklist: ' + checklist.passed + '/' + (checklist.passed + checklist.failed) +
+      ' pass | clearToTrade: ' + (checklist.clearToTrade ? 'YES' : 'NO')
     : '';
 
-  return [
-    `=== ${symbol} — ${dir} SIGNAL ===`,
-    `Score: ${signal.scoreLabel} (${signal.confidence}%) — ${signal.confLabel || 'GOOD'}`,
-    `Body:  ${signal.bodyRatio}% | Retest: ${retestLabel}`,
+  const tgText = [
+    '=== ' + symbol + ' — ' + dir + ' SIGNAL ===',
+    'Score: ' + signal.scoreLabel + ' (' + signal.confidence + '%) — ' + (signal.confLabel || 'GOOD'),
+    'Candle body: ' + signal.bodyRatio + '%',
+    retestType ? 'Retest: ' + retestType + ' @ ₹' + FMT(signal.retest?.level) : null,
     '',
-    '-- Trade Plan --',
-    `Entry: ${FMT(signal.entry?.low)} – ${FMT(signal.entry?.high)}`,
-    `Stop:  ${FMT(signal.sl)}`,
-    `T1:    ${FMT(signal.t1)}  (R:R ${signal.rr}x)`,
-    `T2:    ${FMT(signal.t2)}`,
+    '--- Trade Plan (Index) ---',
+    'Entry:  ₹' + FMT(signal.entry?.low) + ' – ' + FMT(signal.entry?.high),
+    'Stop:   ₹' + FMT(signal.sl),
+    'T1:     ₹' + FMT(signal.t1) + '  (R:R ' + signal.rr + 'x)',
+    'T2:     ₹' + FMT(signal.t2),
     '',
     dimLine,
     chkLine,
-  ].filter(Boolean).join('\n');
+    buildOptionAdviceText(optionAdvice),
+  ].filter(s => s !== null).join('\n');
+
+  const ntfyBody = [
+    symbol + ' ' + dir + ' ' + signal.confidence + '% | ' + (retestType || 'no retest'),
+    'Entry ₹' + FMT(signal.entry?.low) + '-' + FMT(signal.entry?.high) +
+      ' | SL ₹' + FMT(signal.sl) +
+      ' | T1 ₹' + FMT(signal.t1) + ' (' + signal.rr + 'x)',
+    optionAdvice
+      ? 'Option: ' + optionAdvice.recommendation.strike + ' ' + optionAdvice.optionType +
+        ' ₹' + FMT(optionAdvice.recommendation.metrics.ask) +
+        ' | T1: ' + PCT(optionAdvice.recommendation.metrics.pnlAtT1Pct)
+      : 'Score ' + signal.scoreLabel,
+  ].join('\n');
+
+  const topic = process.env.NTFY_TOPIC;
+  await Promise.all([
+    tg(tgText, true),
+    ntfy(topic, symbol + ' ' + dir + ' SIGNAL', ntfyBody, 4),
+  ]);
+  console.log('[notify] Trade alert: ' + symbol + ' ' + signal.direction + ' score=' + signal.scoreLabel);
 }
 
 function buildNtfyBody({ symbol, signal }) {
