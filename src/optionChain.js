@@ -154,12 +154,12 @@ async function getOptionChainData(scrip, currentPrice) {
     }
 
     return { expiry: expiryStr, daysToExpiry, ivAtm, bidAskSpreadPct, strikeOI,
-             pcr, pcrRising, totalCE, totalPE };
+             pcr, pcrRising, totalCE, totalPE, rawChain: oc };
 
   } catch (err) {
     console.warn(`[optionChain] ${scrip.symbol} failed (non-fatal):`, err.message);
     return { expiry: null, daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null,
-             strikeOI: null, pcr: null, pcrRising: null };
+             strikeOI: null, pcr: null, pcrRising: null, rawChain: null };
   }
 }
 
