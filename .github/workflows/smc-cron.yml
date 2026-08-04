@@ -2,10 +2,10 @@ name: SMC Watchlist Alerts
 
 on:
   schedule:
-    - cron: '15 3 * * 1-5'          # 08:45 IST premarket
-    - cron: '45 3 * * 1-5'          # 09:15 IST opening
-    - cron: '0,20,40 4-9 * * 1-5'   # 09:30-14:40 IST intraday
-    - cron: '0,15,30 10 * * 1-5'    # 15:00-15:30 IST close-out
+    - cron: '15 3 * * 1-5'
+    - cron: '45 3 * * 1-5'
+    - cron: '0,20,40 4-9 * * 1-5'
+    - cron: '0,15,30 10 * * 1-5'
   workflow_dispatch:
     inputs:
       mode:
@@ -21,16 +21,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      DHAN_ACCESS_TOKEN: ${{ secrets.DHAN_ACCESS_TOKEN }}
-      DHAN_CLIENT_ID: ${{ secrets.DHAN_CLIENT_ID }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      DHAN_ACCESS_TOKEN:         ${{ secrets.DHAN_ACCESS_TOKEN }}
+      DHAN_CLIENT_ID:            ${{ secrets.DHAN_CLIENT_ID }}
+      ANTHROPIC_API_KEY:         ${{ secrets.ANTHROPIC_API_KEY }}
+      SUPABASE_URL:              ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
-      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-      NTFY_HEALTH_TOPIC: ${{ secrets.NTFY_HEALTH_TOPIC }}
+      TELEGRAM_BOT_TOKEN:        ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID:          ${{ secrets.TELEGRAM_CHAT_ID }}
+      TELEGRAM_WEBHOOK_SECRET:   ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+      NTFY_TOPIC:                ${{ secrets.NTFY_TOPIC }}
+      NTFY_HEALTH_TOPIC:         ${{ secrets.NTFY_HEALTH_TOPIC }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -38,14 +38,6 @@ jobs:
           node-version: '24'
           cache: 'npm'
       - run: npm ci
-
-      - name: Debug env (remove after confirming)
-        run: |
-          echo "SUPABASE_URL:    $([ -n "$SUPABASE_URL" ]    && echo SET || echo MISSING)"
-          echo "TELEGRAM_TOKEN:  $([ -n "$TELEGRAM_BOT_TOKEN" ] && echo SET || echo MISSING)"
-          echo "NTFY_TOPIC:      $([ -n "$NTFY_TOPIC" ]      && echo SET || echo MISSING)"
-          echo "DHAN_TOKEN:      $([ -n "$DHAN_ACCESS_TOKEN" ] && echo SET || echo MISSING)"
-
       - name: Determine mode
         id: mode
         run: |
@@ -58,6 +50,5 @@ jobs:
             else echo "mode=intraday" >> "$GITHUB_OUTPUT"
             fi
           fi
-
       - name: Run SMC analysis
         run: node src/analyze.js "${{ steps.mode.outputs.mode }}" "${{ github.event.inputs.symbol }}"
