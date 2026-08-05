@@ -5,7 +5,8 @@
     "api/telegram-webhook.js": { "maxDuration": 30 },
     "api/health.js":           { "maxDuration": 10 },
     "api/dashboard-data.js":   { "maxDuration": 15 },
-    "api/dashboard.js":        { "maxDuration": 10 }
+    "api/dashboard.js":        { "maxDuration": 10 },
+    "api/chart-data.js": { "maxDuration": 20 }
   },
   "routes": [
     { "handle": "filesystem" },
