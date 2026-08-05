@@ -3,6 +3,7 @@
  * Protected by DASHBOARD_SECRET env var.
  * GET /api/dashboard-data?key=<secret>
  */
+res.setHeader('Access-Control-Allow-Origin', '*');
 const { readCache } = require('../src/cache');
 
 module.exports = async (req, res) => {
