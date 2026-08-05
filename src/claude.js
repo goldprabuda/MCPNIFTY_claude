@@ -1,83 +1,176 @@
 /**
- * claude.js — turns the raw SMC structure JSON into a short trader-readable
- * narrative with explicit price levels for both bullish and bearish scenarios.
+ * src/claude.js — narrative generation with 3-tier failover.
  *
- * Requires env var: ANTHROPIC_API_KEY
+ * Tier 1: Claude API (claude-sonnet-4-6)          ← ANTHROPIC_API_KEY
+ * Tier 2: Gemini API (gemini-3.6-flash)            ← GEMINI_API_KEY
+ * Tier 3: Rule-based summary                       ← always works, no API needed
+ *
+ * The pipeline (signal, option advice, cache write, alerts) always completes
+ * regardless of which tier handles the narrative.
  */
-const MODEL = 'claude-sonnet-4-6';
 
-const SYSTEM_PROMPT = `You are a Smart Money Concepts (SMC) trading structure analyst.
-You will be given: a symbol, a mode (premarket / opening / intraday), the current price,
-a JSON object describing swing structure, order blocks, fair value gaps, BOS/CHoCH events,
-premium/discount zone, and liquidity pools (including EQH/EQL with swept status), and —
-for opening/intraday modes — a trade checklist object.
+const SYSTEM_PROMPT =
+  'You are an SMC (Smart Money Concepts) trading analyst for Indian equity and index markets. ' +
+  'Given symbol, mode, price, structure (order blocks, EQH/EQL, BOS/CHoCH, premium/discount), ' +
+  'signal engine result and trade checklist, write a concise push-notification alert of max 120 words. ' +
+  'If signal fired: lead with direction, score, retest type, entry zone, SL, T1 in one paragraph. ' +
+  'If no signal: one-line structure read, Scenario A (bullish trigger + target), ' +
+  'Scenario B (bearish trigger + target), one invalidation level. ' +
+  'End with checklist summary (pass/fail/unknown counts, clearToTrade true/false). ' +
+  'Numbers must be specific. No markdown, no headers, plain text only.';
 
-The JSON includes \`liquidity.eqh\` / \`liquidity.eql\` (equal highs / equal lows —
-clustered swing levels within a tolerance, each flagged \`swept: true/false\`).
-Unswept EQH/EQL are the most relevant draw-on-liquidity targets; prioritize
-those over the raw swing extremes when picking targets.
+// ── Tier 3: rule-based fallback ───────────────────────────────────────────────
 
-The JSON also includes \`primarySignal\` — the ONE specific mechanism that
-survived backtesting and stress-testing on 5 years of Nifty daily data (see
-/backtest/ in this repo): a fresh EQH/EQL sweep-and-reversal, taken only when
-it agrees with the EMA10/30 trend. It has \`fired\` (bool), \`direction\`,
-\`emaTrend\`, and \`reason\`. Out-of-sample this showed ~0.30%/trade expectancy,
-57% win rate — real but thin, and the most recent 12-month backtest fold
-showed the edge nearly vanish, so treat it as promising, not proven.
-  - If \`primarySignal.fired\` is true: lead the alert with this — it's the
-    headline, not a footnote. State the direction and reason plainly.
-  - If a sweep happened but got filtered out (\`primarySignal.sweep\` is set,
-    \`fired\` is false): mention it explicitly as "sweep occurred but filtered
-    by trend disagreement" — this is meaningfully different from "nothing happened."
-  - If no sweep at all: don't dwell on it, move on to the general structure read.
-Never call this the same as an unfiltered SMC read — it's the backtested trigger.
+function buildFallbackNarrative({ symbol, mode, structure }) {
+  const sig   = structure.signal || {};
+  const pd    = structure.macroPremiumDiscount || structure.premiumDiscount || {};
+  const liq   = structure.liquidity || {};
+  const chk   = structure.checklist || {};
+  const price = structure.currentPrice;
+  const trend = structure.trend;
+  const fmt   = n => n != null ? Number(n).toLocaleString('en-IN', { maximumFractionDigits: 0 }) : '—';
+  const eqh   = (liq.eqhUnswept || [])[0];
+  const eql   = (liq.eqlUnswept || [])[0];
+  const ob    = structure.orderBlocks || {};
 
-The trade checklist has \`checklist.items\` covering eight gates: direction (leads
-with primarySignal if present, else SMC vs 5m change-in-OI), htfAlignment
-(15m/1h/daily), levels (valid zone vs mid-range), volatility (IV extreme), theta
-(days to expiry), liquidity (spread/volume/OI), momentum (RSI/VWAP/volume), and
-risk (stop/target/size defined). Each item has a \`status\` of 'pass' | 'fail' |
-'unknown' and a \`note\` string. 'unknown' means that data source isn't wired up
-yet — treat it as NOT checked, never as a pass. \`checklist.passed\`/\`failed\`/
-\`unknown\` give the counts, and \`checklist.clearToTrade\` is the overall gate
-(false if anything failed, or too much is still unknown).
+  if (sig.fired) {
+    return (
+      symbol + ' — ' + (sig.direction || '').toUpperCase() + ' SIGNAL [' + mode + ']\n' +
+      'Score ' + (sig.scoreLabel || '?') + ' (' + (sig.confidence || '?') + '%) — ' + (sig.confLabel || 'GOOD') + '. ' +
+      (sig.retest && sig.retest.type !== 'none' ? sig.retest.type + ' retest confirmed. ' : '') +
+      'Entry ₹' + fmt(sig.entry?.low) + '–' + fmt(sig.entry?.high) +
+      ' | Stop ₹' + fmt(sig.sl) +
+      ' | T1 ₹' + fmt(sig.t1) + ' (R:R ' + (sig.rr || '?') + '×).\n' +
+      'Checklist: ' + (chk.passed || 0) + ' pass / ' + (chk.failed || 0) + ' fail / ' +
+      (chk.unknown || 0) + ' unknown. ' +
+      (chk.clearToTrade ? 'CLEAR TO TRADE.' : 'NOT clear — check failing gates.')
+    );
+  }
 
-Write a concise alert (max ~150 words) with:
-1. If primarySignal.fired: lead with it (direction + reason), one line.
-   Otherwise, one-line structure read (trend + where price sits vs premium/discount).
-2. Scenario A (bullish) - the trigger level, and target(s) referencing the nearest unswept EQH if one is in play.
-3. Scenario B (bearish) - the trigger level, and target(s) referencing the nearest unswept EQL if one is in play.
-4. The single invalidation level that flips the bias.
-5. If a checklist is present: state the passed/failed/unknown counts, name every item with
-   status 'fail' along with its note, and say plainly whether \`checklist.clearToTrade\` is
-   true or false. If false, do not word anything as a go-ahead — list what's blocking it instead.
+  const zone = pd.pctIntoRange != null
+    ? (pd.pctIntoRange > 60 ? 'premium zone' : pd.pctIntoRange < 40 ? 'discount zone' : 'equilibrium')
+    : '';
 
-Be specific with numbers from the JSON. No disclaimers, no fluff, no markdown headers -
-this goes straight into a push notification. Never state a move as certain; frame both
-scenarios as conditional on the trigger level.`;
+  return (
+    symbol + ' [' + mode + '] — ' +
+    (trend === 'up' ? 'Uptrend' : trend === 'down' ? 'Downtrend' : 'Trend unclear') +
+    (zone ? ', price in ' + zone : '') + '. ' +
+    'Score ' + (sig.scoreLabel || 'pending') + '.\n' +
+    'Scenario A ↑: Break above ₹' +
+    fmt(ob.bearish?.bottom || (price && Math.round(price * 1.005))) +
+    ' → EQH ₹' + fmt(eqh?.price) + '.\n' +
+    'Scenario B ↓: Fail below ₹' +
+    fmt(ob.bullish?.top || (price && Math.round(price * 0.995))) +
+    ' → EQL ₹' + fmt(eql?.price) + '.\n' +
+    'Invalidation: Close beyond ₹' + fmt(eql?.price || (price && Math.round(price * 0.985))) + '.\n' +
+    'Checklist: ' + (chk.passed || 0) + '/' + ((chk.passed || 0) + (chk.failed || 0)) +
+    ' pass. ' + (chk.clearToTrade ? 'Clear to trade.' : 'Not clear yet.')
+  );
+}
 
-async function generateNarrative({ symbol, mode, structure, checklist }) {
-  const userContent = `Symbol: ${symbol}\nMode: ${mode}\nStructure JSON:\n${JSON.stringify(structure, null, 2)}${checklist ? `\nTrade checklist:\n${JSON.stringify(checklist, null, 2)}` : ''}`;
+// ── Build prompt (shared by Claude + Gemini) ──────────────────────────────────
+
+function buildUserPrompt(symbol, mode, structure) {
+  return JSON.stringify({
+    symbol, mode,
+    currentPrice:    structure.currentPrice,
+    trend:           structure.trend,
+    signal:          structure.signal,
+    orderBlocks:     structure.orderBlocks,
+    premiumDiscount: structure.macroPremiumDiscount || structure.premiumDiscount,
+    liquidity: {
+      eqhUnswept: (structure.liquidity?.eqhUnswept || []).slice(0, 2),
+      eqlUnswept: (structure.liquidity?.eqlUnswept || []).slice(0, 2),
+    },
+    recentEvents: (structure.recentEvents || []).slice(-3),
+    checklist:    structure.checklist,
+  });
+}
+
+// ── Tier 1: Claude ────────────────────────────────────────────────────────────
+
+async function callClaude(userMsg) {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) throw new Error('ANTHROPIC_API_KEY not set');
 
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': process.env.ANTHROPIC_API_KEY,
-      'anthropic-version': '2023-06-01',
-    },
+    headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
     body: JSON.stringify({
-      model: MODEL,
-      max_tokens: 400,
+      model: 'claude-sonnet-4-6', max_tokens: 300,
       system: SYSTEM_PROMPT,
-      messages: [{ role: 'user', content: userContent }],
+      messages: [{ role: 'user', content: userMsg }],
     }),
   });
 
   const data = await res.json();
-  if (!res.ok) throw new Error(`Claude API error: ${JSON.stringify(data)}`);
-  const textBlock = data.content.find(b => b.type === 'text');
-  return textBlock ? textBlock.text.trim() : '(no narrative generated)';
+  if (!res.ok) {
+    const msg = data?.error?.message || JSON.stringify(data);
+    // Classify as credits error so caller knows to failover
+    if (msg.includes('credit') || msg.includes('balance')) throw new Error('CREDITS_EXHAUSTED: ' + msg);
+    if (res.status === 429) throw new Error('RATE_LIMITED: ' + msg);
+    throw new Error('CLAUDE_ERROR: ' + msg);
+  }
+
+  const text = data.content?.[0]?.text;
+  if (!text) throw new Error('CLAUDE_ERROR: empty response');
+  return text;
+}
+
+// ── Tier 2: Gemini ────────────────────────────────────────────────────────────
+
+async function callGemini(userMsg) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error('GEMINI_API_KEY not set');
+
+  const model = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+  const url   = 'https://generativelanguage.googleapis.com/v1beta/models/' +
+                model + ':generateContent?key=' + apiKey;
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents: [{ role: 'user', parts: [{ text: userMsg }] }],
+      generationConfig: { maxOutputTokens: 300, temperature: 0.3 },
+    }),
+  });
+
+  const data = await res.json();
+  if (!res.ok) throw new Error('GEMINI_ERROR: ' + JSON.stringify(data?.error || data));
+
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!text) throw new Error('GEMINI_ERROR: empty response');
+  return text;
+}
+
+// ── Main export ───────────────────────────────────────────────────────────────
+
+async function generateNarrative({ symbol, mode, structure }) {
+  const userMsg = buildUserPrompt(symbol, mode, structure);
+
+  // Tier 1 — Claude
+  try {
+    const text = await callClaude(userMsg);
+    console.log('[claude] Tier 1 (Claude) succeeded for ' + symbol);
+    return text;
+  } catch (err) {
+    console.warn('[claude] Tier 1 failed for ' + symbol + ': ' + err.message);
+  }
+
+  // Tier 2 — Gemini
+  try {
+    const text = await callGemini(userMsg);
+    console.log('[claude] Tier 2 (Gemini) succeeded for ' + symbol);
+    return text;
+  } catch (err) {
+    console.warn('[claude] Tier 2 failed for ' + symbol + ': ' + err.message);
+  }
+
+  // Tier 3 — Rule-based (always works)
+  console.warn('[claude] Tier 3 (rule-based) for ' + symbol + ' — add ANTHROPIC_API_KEY or GEMINI_API_KEY');
+  return buildFallbackNarrative({ symbol, mode, structure });
 }
 
 module.exports = { generateNarrative };
