@@ -1,9 +1,7 @@
 /**
- * api/chart-data.js  — ADD TO EXISTING SMC BOT (MCPNIFTY_claude)
+ * api/chart-data.js — OHLC candles + SMC annotations for the Options Terminal chart.
+ * Add this file to the MCPNIFTY_claude repo (existing SMC bot).
  * GET /api/chart-data?symbol=NIFTY&key=SECRET
- *
- * Returns OHLC candles + SMC annotations for the Options Terminal chart.
- * Also adds CORS headers so the new React project can call this cross-origin.
  */
 const { getActiveWatchlist } = require('../src/supabase');
 const { getDailyHistorical }  = require('../src/dhan');
@@ -15,27 +13,22 @@ function daysAgoISO(n) {
   return d.toISOString().slice(0, 10);
 }
 
-// Generate daily timestamps for candles that have no timestamp field
-function makeTimes(count) {
+// Build daily timestamps for candles (skip weekends, go backwards from today)
+function buildTimestamps(count) {
   const times = [];
-  const msPerDay = 864e5;
-  let t = new Date(); t.setHours(0,0,0,0);
-  for (let i = count - 1; i >= 0; i--) {
-    let d = new Date(t - i * msPerDay);
-    // Skip weekends (Sat=6, Sun=0) — rough approximation
-    while (d.getDay() === 0 || d.getDay() === 6) {
-      i--;
-      d = new Date(t - i * msPerDay);
-    }
-    times.push(Math.floor(d.getTime() / 1000));
+  const MS    = 864e5;
+  let d = new Date(); d.setHours(15, 30, 0, 0); // 3:30 PM IST close
+  while (times.length < count) {
+    const day = d.getDay();
+    if (day !== 0 && day !== 6) times.unshift(Math.floor(d.getTime() / 1000));
+    d = new Date(d.getTime() - MS);
   }
   return times;
 }
 
 module.exports = async (req, res) => {
-  // CORS — allow the Options Terminal to call this endpoint
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS');
+  res.setHeader('Content-Type', 'application/json');
   if (req.method === 'OPTIONS') return res.status(200).end();
 
   const secret = process.env.DASHBOARD_SECRET;
@@ -49,59 +42,68 @@ module.exports = async (req, res) => {
     const scrip = watchlist.find(s => s.symbol === symbol);
     if (!scrip) return res.status(404).json({ error: symbol + ' not in watchlist' });
 
-    // Fetch 90 days of daily candles
+    // Fetch 90 days daily candles
     const candles = await getDailyHistorical({
       securityId:      scrip.security_id,
       exchangeSegment: scrip.exchange_segment,
       instrument:      scrip.instrument,
-      fromDate:        daysAgoISO(90),
+      fromDate:        daysAgoISO(120),
       toDate:          new Date().toISOString().slice(0, 10),
     });
 
-    if (!candles || !candles.length) return res.status(500).json({ error: 'No candle data' });
+    if (!candles || !candles.length) {
+      return res.status(500).json({ error: 'No candle data returned from Dhan' });
+    }
 
-    // Build chart candle array — use timestamp from Dhan if available, else generate
-    const times = makeTimes(candles.length);
-    const chartCandles = candles.map((c, i) => ({
-      time:   c.timestamp ? Math.floor(c.timestamp / 1000) : times[i],
-      open:   c.open,  high:   c.high,
-      low:    c.low,   close:  c.close,
-      volume: c.volume || 0,
-    }));
+    // Build timestamps — use Dhan timestamp if available, else generate
+    const times = buildTimestamps(candles.length);
+    const chartCandles = candles.map((c, i) => {
+      // Dhan returns timestamps in milliseconds or seconds — normalize to seconds
+      let t = c.timestamp;
+      if (t) { if (t > 1e12) t = Math.floor(t / 1000); }
+      else    { t = times[i] || (Math.floor(Date.now() / 1000) - (candles.length - i) * 86400); }
+      return { time: t, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume || 0 };
+    }).filter(c => c.open && c.high && c.low && c.close);
+
+    // Remove duplicate timestamps (lightweight-charts requires unique ascending times)
+    const seen = new Set();
+    const deduped = chartCandles.filter(c => {
+      if (seen.has(c.time)) return false;
+      seen.add(c.time); return true;
+    }).sort((a, b) => a.time - b.time);
 
     // SMC annotations
     const structure = analyzeSMC(candles, { eqTolerancePct: Number(scrip.eq_tolerance_pct) || 0.15 });
     const swings    = findSwings(candles, 2, 2);
     const pd        = findPremiumDiscount(swings, structure.currentPrice);
 
-    // Also pull cached signal + option advice
-    const cacheRows = await readCache();
-    const cached    = cacheRows.find(r => r.symbol === symbol);
-    const sig       = cached?.primary_signal || {};
+    // Pull cached signal for entry/SL/T1 lines on chart
+    let cachedSignal = null;
+    try {
+      const rows = await readCache();
+      const row  = rows.find(r => r.symbol === symbol);
+      const sig  = row?.primary_signal;
+      if (sig?.fired) {
+        cachedSignal = { direction: sig.direction, entry: sig.entry, sl: sig.sl, t1: sig.t1, t2: sig.t2, retest: sig.retest };
+      }
+    } catch (_) {}
 
-    res.status(200).json({
+    return res.status(200).json({
       symbol,
-      candles:     chartCandles,
+      candles:      deduped,
       currentPrice: structure.currentPrice,
       trend:        structure.trend,
       annotations: {
-        orderBlocks:     structure.orderBlocks,
+        orderBlocks:     structure.orderBlocks  || null,
         eqhUnswept:      (structure.liquidity?.eqhUnswept || []).slice(0, 3),
         eqlUnswept:      (structure.liquidity?.eqlUnswept || []).slice(0, 3),
-        premiumDiscount: pd,
-        recentBOS:       (structure.recentEvents || []).filter(e => e.type === 'BOS').slice(-2),
-        signal: sig.fired ? {
-          direction: sig.direction,
-          entry:     sig.entry,
-          sl:        sig.sl,
-          t1:        sig.t1,
-          t2:        sig.t2,
-          retest:    sig.retest,
-        } : null,
+        premiumDiscount: pd || null,
+        signal:          cachedSignal,
       },
     });
+
   } catch (err) {
-    console.error('[chart-data]', err.message);
-    res.status(500).json({ error: err.message });
+    console.error('[chart-data] error:', err.message);
+    return res.status(500).json({ error: err.message, stack: err.stack?.split('\n')[1] });
   }
 };
