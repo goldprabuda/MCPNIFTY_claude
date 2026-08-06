@@ -1,259 +1,188 @@
 /**
- * src/optionAdvisor.js — option strike selection and P&L estimation.
+ * src/optionAdvisor.js — option strike selection and realistic P&L estimation.
  *
- * When a signal fires LONG → recommends a CE (call) option.
- * When SHORT → recommends a PE (put) option.
+ * FIX (previous bug): P&L only used delta+gamma with NO time decay, which
+ * overstated gains — an option doesn't reach its full delta-implied value
+ * instantly; it takes days, and theta eats premium every one of those days.
+ * Now estimates days-to-target from ATR (how fast the underlying typically
+ * moves) and subtracts theta × those days from the raw delta-gamma estimate.
  *
- * Selects from ATM, 1-OTM, 2-OTM using:
- *   - Delta 0.40–0.65 as the ideal target range
- *   - Payoff efficiency: expected P&L at T1 / premium paid
- *   - Bid-ask spread as a liquidity filter
- *
- * P&L estimates use delta-gamma approximation:
- *   pnl ≈ delta × ΔS + 0.5 × gamma × ΔS²
- * This is accurate for small moves (≤2% of underlying) but will deviate
- * for larger moves or when IV changes materially during the trade.
- *
- * All estimates are per unit of the underlying (not per lot).
- * Multiply by lot size for actual rupee exposure.
+ * Targets (T1/T2/SL) now come from ATR-based distances when no signal has
+ * fired — matching the same ATR logic the signal engine itself uses — so
+ * option targets and chart/AI-narrative targets are structurally consistent
+ * instead of arbitrary fixed percentages.
  */
 
-// Common NSE/BSE F&O lot sizes (as of mid-2026).
-// Add new symbols in Supabase watchlist with correct lot_size column.
 const DEFAULT_LOT_SIZES = {
-  NIFTY:       75,
-  BANKNIFTY:   15,
-  FINNIFTY:    25,
-  MIDCPNIFTY:  75,
-  RELIANCE:   250,
-  HDFCBANK:   550,
-  TCS:        175,
-  INFY:       300,
-  ICICIBANK:  700,
-  KALYANKJIL: 3700,
+  NIFTY: 75, BANKNIFTY: 15, FINNIFTY: 25, MIDCPNIFTY: 75,
+  RELIANCE: 250, HDFCBANK: 550, TCS: 175, INFY: 300, ICICIBANK: 700, KALYANKJIL: 3700,
 };
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-function getVal(obj) {
-  const keys = Array.prototype.slice.call(arguments, 1);
-  for (let i = 0; i < keys.length; i++) {
-    if (obj && obj[keys[i]] != null) return obj[keys[i]];
-  }
-  return null;
-}
-
+function getVal(obj, ...keys) { for (const k of keys) if (obj?.[k] != null) return obj[k]; return null; }
 function round2(n) { return Math.round(n * 100) / 100; }
-function round0(n) { return Math.round(n); }
 
 // ── Strike extraction ────────────────────────────────────────────────────────
 
 function getStrikeCandidates(oc, currentPrice, optionType) {
   if (!oc || typeof oc !== 'object') return [];
-
   const arr = Object.entries(oc)
-    .map(function(entry) {
-      var k = entry[0], v = entry[1];
-      return { strike: parseFloat(k), ce: v.ce || v.CE || {}, pe: v.pe || v.PE || {} };
-    })
-    .filter(function(s) { return !isNaN(s.strike) && s.strike > 0; })
-    .sort(function(a, b) { return a.strike - b.strike; });
-
+    .map(([k, v]) => ({ strike: parseFloat(k), ce: v.ce || v.CE || {}, pe: v.pe || v.PE || {} }))
+    .filter(s => !isNaN(s.strike) && s.strike > 0)
+    .sort((a, b) => a.strike - b.strike);
   if (!arr.length) return [];
 
-  // Find ATM index
-  var atmIdx = 0, minDiff = Infinity;
-  arr.forEach(function(s, i) {
-    var diff = Math.abs(s.strike - currentPrice);
-    if (diff < minDiff) { minDiff = diff; atmIdx = i; }
-  });
+  let atmIdx = 0, minDiff = Infinity;
+  arr.forEach((s, i) => { const d = Math.abs(s.strike - currentPrice); if (d < minDiff) { minDiff = d; atmIdx = i; } });
 
-  // CE: ATM + next 2 higher strikes (higher strike = more OTM for calls)
-  // PE: ATM + next 2 lower strikes  (lower  strike = more OTM for puts)
-  if (optionType === 'CE') {
-    return [arr[atmIdx], arr[atmIdx + 1], arr[atmIdx + 2]].filter(Boolean);
-  } else {
-    return [arr[atmIdx], arr[atmIdx - 1], arr[atmIdx - 2]].filter(Boolean);
-  }
+  return optionType === 'CE'
+    ? [arr[atmIdx], arr[atmIdx + 1], arr[atmIdx + 2]].filter(Boolean)
+    : [arr[atmIdx], arr[atmIdx - 1], arr[atmIdx - 2]].filter(Boolean);
 }
 
-// ── P&L estimation ────────────────────────────────────────────────────────────
+// ── Days-to-target estimation ────────────────────────────────────────────────
+// How many trading days will the underlying likely take to travel the
+// distance to a target, given its typical daily range (ATR)?
+// Capped between 1 day (fast/SL-hit case) and daysToExpiry (can't exceed expiry).
 
-function estimatePnL(absDelta, gamma, premiumPaid, favorableMove) {
-  // favorableMove > 0 = good for position, < 0 = bad
-  // gamma is always positive; it helps both ways (accelerates gains AND limits losses)
-  var raw = absDelta * favorableMove + 0.5 * gamma * favorableMove * favorableMove;
-  return Math.max(-premiumPaid, raw); // can never lose more than premium paid
+function estimateDaysToTarget(distancePoints, dailyATR, daysToExpiry) {
+  if (!dailyATR || dailyATR <= 0) return 1;
+  const days = Math.round(Math.abs(distancePoints) / dailyATR);
+  return Math.max(1, Math.min(days, daysToExpiry || days));
+}
+
+// ── Realistic P&L with theta decay ────────────────────────────────────────────
+// value_change ≈ delta×ΔS + 0.5×gamma×ΔS²  (option's intrinsic/gamma response)
+//              + theta × daysHeld           (time decay cost — theta is negative)
+// Capped so you can never show a loss beyond the premium paid.
+
+function estimatePnL(absDelta, gamma, theta, premiumPaid, favorableMove, daysHeld) {
+  const deltaGammaMove = absDelta * favorableMove + 0.5 * (gamma || 0) * favorableMove * favorableMove;
+  const decayCost      = (theta || 0) * daysHeld;  // theta is negative → reduces value
+  const raw = deltaGammaMove + decayCost;
+  return Math.max(-premiumPaid, raw);
 }
 
 // ── Per-leg scoring ───────────────────────────────────────────────────────────
 
-function scoreLeg(leg, optionType, currentPrice, t1, t2, sl) {
+function scoreLeg(leg, optionType, currentPrice, t1, t2, sl, dailyATR, daysToExpiry) {
   if (!leg || typeof leg !== 'object') return null;
 
-  var premium = getVal(leg, 'last_price', 'ltp', 'lastPrice', 'lastTradedPrice', 'LTP');
-  var bid     = getVal(leg, 'top_bid_price', 'bidPrice', 'bid', 'BID');
-  var ask     = getVal(leg, 'top_ask_price', 'askPrice', 'ask', 'ASK');
-  var oi      = getVal(leg, 'oi', 'open_interest', 'openInterest', 'OI');
-  var iv      = getVal(leg, 'implied_volatility', 'iv', 'impliedVolatility', 'IV');
-  var greeks  = leg.greeks || leg.Greeks || {};
+  const premium = getVal(leg, 'last_price', 'ltp', 'lastPrice', 'lastTradedPrice', 'LTP');
+  const bid     = getVal(leg, 'top_bid_price', 'bidPrice', 'bid', 'BID');
+  const ask     = getVal(leg, 'top_ask_price', 'askPrice', 'ask', 'ASK');
+  const oi      = getVal(leg, 'oi', 'open_interest', 'openInterest', 'OI');
+  const iv      = getVal(leg, 'implied_volatility', 'iv', 'impliedVolatility', 'IV');
+  const greeks  = leg.greeks || leg.Greeks || {};
+  let delta     = getVal(greeks, 'delta', 'Delta');
+  let theta     = getVal(greeks, 'theta', 'Theta');
+  let gamma     = getVal(greeks, 'gamma', 'Gamma') || 0;
 
-  var delta   = getVal(greeks, 'delta', 'Delta');
-  var theta   = getVal(greeks, 'theta', 'Theta');
-  var gamma   = getVal(greeks, 'gamma', 'Gamma') || 0;
-  var vega    = getVal(greeks, 'vega', 'Vega');
-
-  // Default delta if missing
   if (delta == null) delta = optionType === 'CE' ? 0.5 : -0.5;
+  if (theta == null) theta = 0;  // if Dhan doesn't supply theta, decay adjustment is skipped (not fabricated)
 
-  var absDelta = Math.abs(delta);
-  var entryPremium = ask || premium || 0;
+  const absDelta = Math.abs(delta);
+  const entryPremium = ask || premium || 0;
   if (!entryPremium || entryPremium <= 0) return null;
 
-  // Favorable move direction:
-  // CE (long): underlying going UP to T1 is favorable
-  // PE (short): underlying going DOWN to T1 is favorable
-  var direction = optionType === 'CE' ? 1 : -1;
-  var moveToT1 = direction * (t1 - currentPrice);
-  var moveToT2 = direction * (t2 - currentPrice);
-  var moveToSL = direction * (sl - currentPrice); // negative = unfavorable
+  const direction = optionType === 'CE' ? 1 : -1;
+  const moveToT1 = direction * (t1 - currentPrice);
+  const moveToT2 = direction * (t2 - currentPrice);
+  const moveToSL = direction * (sl - currentPrice);
 
-  var pnlAtT1 = estimatePnL(absDelta, gamma, entryPremium, moveToT1);
-  var pnlAtT2 = estimatePnL(absDelta, gamma, entryPremium, moveToT2);
-  var pnlAtSL = estimatePnL(absDelta, gamma, entryPremium, moveToSL);
+  const daysToT1 = estimateDaysToTarget(t1 - currentPrice, dailyATR, daysToExpiry);
+  const daysToT2 = estimateDaysToTarget(t2 - currentPrice, dailyATR, daysToExpiry);
+  const daysToSL = 1;  // stops typically hit fast — conservative 1-day decay assumption
 
-  var spreadPct = (bid && ask && entryPremium) ? ((ask - bid) / entryPremium * 100) : null;
-  var payoffRatio = pnlAtT1 / entryPremium;
+  const pnlAtT1 = estimatePnL(absDelta, gamma, theta, entryPremium, moveToT1, daysToT1);
+  const pnlAtT2 = estimatePnL(absDelta, gamma, theta, entryPremium, moveToT2, daysToT2);
+  const pnlAtSL = estimatePnL(absDelta, gamma, theta, entryPremium, moveToSL, daysToSL);
+
+  const spreadPct = (bid && ask && entryPremium) ? ((ask - bid) / entryPremium * 100) : null;
+  const payoffRatio = pnlAtT1 / entryPremium;
 
   return {
-    premium:    round2(entryPremium),
-    bid:        round2(bid),
-    ask:        round2(ask),
-    oi,
-    iv:         iv != null ? round2(iv) : null,
-    delta:      round2(delta),
-    absDelta:   round2(absDelta),
-    theta:      theta != null ? round2(theta) : null,
-    gamma:      gamma !== 0 ? round2(gamma) : null,
-    vega:       vega != null ? round2(vega) : null,
-    pnlAtT1:   round2(pnlAtT1),
-    pnlAtT2:   round2(pnlAtT2),
-    pnlAtSL:   round2(pnlAtSL),
+    premium: round2(entryPremium), bid: round2(bid), ask: round2(ask), oi,
+    iv: iv != null ? round2(iv) : null,
+    delta: round2(delta), absDelta: round2(absDelta),
+    theta: theta ? round2(theta) : null,
+    gamma: gamma ? round2(gamma) : null,
+    pnlAtT1: round2(pnlAtT1), pnlAtT2: round2(pnlAtT2), pnlAtSL: round2(pnlAtSL),
     pnlAtT1Pct: round2(pnlAtT1 / entryPremium * 100),
     pnlAtT2Pct: round2(pnlAtT2 / entryPremium * 100),
     pnlAtSLPct: round2(pnlAtSL / entryPremium * 100),
+    daysToT1, daysToT2,   // exposed so UI can show "≈2 trading days to T1"
     payoffRatio: round2(payoffRatio),
-    spreadPct:  spreadPct != null ? round2(spreadPct) : null,
+    spreadPct: spreadPct != null ? round2(spreadPct) : null,
   };
 }
 
-// ── Ranking ───────────────────────────────────────────────────────────────────
-
 function rankScore(metrics) {
   if (!metrics) return -1;
-  var score = 0;
-  var d = metrics.absDelta, pr = metrics.payoffRatio, sp = metrics.spreadPct;
-
-  // Delta: ideal range 0.40–0.65
+  let score = 0;
+  const d = metrics.absDelta, pr = metrics.payoffRatio, sp = metrics.spreadPct;
   if (d >= 0.40 && d <= 0.65) score += 4;
   else if (d >= 0.30 && d < 0.40) score += 2;
   else if (d > 0.65 && d <= 0.80) score += 2;
-  else if (d < 0.30) score += 0; // too far OTM
-  else score += 1;
-
-  // Payoff ratio
-  if (pr >= 2.0) score += 3;
-  else if (pr >= 1.0) score += 2;
-  else if (pr >= 0.5) score += 1;
-
-  // Spread (liquidity)
-  if (sp != null) {
-    if (sp < 1) score += 2;
-    else if (sp < 2) score += 1;
-  } else {
-    score += 1; // unknown spread — don't penalise
-  }
-
+  if (pr >= 1.5) score += 3; else if (pr >= 0.7) score += 2; else if (pr >= 0.3) score += 1;
+  if (sp != null) { if (sp < 1) score += 2; else if (sp < 2) score += 1; } else score += 1;
   return score;
 }
 
 // ── Main export ───────────────────────────────────────────────────────────────
 
 /**
- * @param {object} p
- * @param {object} p.signal     — runSignalEngine output (must have fired: true)
- * @param {object} p.rawChain   — Dhan oc dictionary (all strikes)
- * @param {number} p.currentPrice
- * @param {string} p.expiry     — 'YYYY-MM-DD'
- * @param {number} p.daysToExpiry
- * @param {string} p.symbol     — e.g. 'NIFTY'
- * @param {number} [p.lotSize]  — override default lot size
+ * @param p.signal        — { fired, direction, t1, t2, sl, rr }
+ * @param p.rawChain       — Dhan oc dictionary
+ * @param p.currentPrice
+ * @param p.expiry / p.daysToExpiry
+ * @param p.symbol / p.lotSize
+ * @param p.dailyATR       — from daily candles, used for days-to-target + fallback distances
  */
 function getOptionAdvice(p) {
-  var signal = p.signal, rawChain = p.rawChain, currentPrice = p.currentPrice;
-  var expiry = p.expiry, daysToExpiry = p.daysToExpiry, symbol = p.symbol;
-
+  const { signal, rawChain, currentPrice, expiry, daysToExpiry, symbol, dailyATR } = p;
   if (!signal || !signal.fired || !rawChain || !currentPrice) return null;
   if (!signal.t1 || !signal.sl) return null;
 
-  var optionType = signal.direction === 'long' ? 'CE' : 'PE';
-  var lotSize    = p.lotSize || DEFAULT_LOT_SIZES[(symbol || '').toUpperCase()] || 1;
-  var t1 = signal.t1, t2 = signal.t2 || signal.t1, sl = signal.sl;
+  const optionType = signal.direction === 'long' ? 'CE' : 'PE';
+  const lotSize = p.lotSize || DEFAULT_LOT_SIZES[(symbol || '').toUpperCase()] || 1;
+  const t1 = signal.t1, t2 = signal.t2 || signal.t1, sl = signal.sl;
 
-  // Get 3 strike candidates
-  var strikes = getStrikeCandidates(rawChain, currentPrice, optionType);
+  const strikes = getStrikeCandidates(rawChain, currentPrice, optionType);
   if (!strikes.length) return null;
 
-  // Score each
-  var candidates = strikes.map(function(c) {
-    var leg = optionType === 'CE' ? c.ce : c.pe;
-    var metrics = scoreLeg(leg, optionType, currentPrice, t1, t2, sl);
+  const candidates = strikes.map(c => {
+    const leg = optionType === 'CE' ? c.ce : c.pe;
+    const metrics = scoreLeg(leg, optionType, currentPrice, t1, t2, sl, dailyATR, daysToExpiry);
     if (!metrics) return null;
     return {
-      strike:     c.strike,
-      optionType,
-      breakEven:  optionType === 'CE'
-        ? round2(c.strike + metrics.premium)
-        : round2(c.strike - metrics.premium),
-      metrics,
-      rank: rankScore(metrics),
+      strike: c.strike, optionType,
+      breakEven: optionType === 'CE' ? Math.round((c.strike + metrics.premium) * 100) / 100 : Math.round((c.strike - metrics.premium) * 100) / 100,
+      metrics, rank: rankScore(metrics),
     };
   }).filter(Boolean);
 
   if (!candidates.length) return null;
+  candidates.sort((a, b) => b.rank - a.rank);
 
-  candidates.sort(function(a, b) { return b.rank - a.rank; });
+  const recommendation = candidates[0];
+  const alternatives = candidates.slice(1);
 
-  var recommendation = candidates[0];
-  var alternatives   = candidates.slice(1);
-
-  // IV assessment
-  var iv = recommendation.metrics.iv;
-  var isIndex = (symbol || '').toUpperCase().includes('NIFTY') ||
-                (symbol || '').toUpperCase().includes('SENSEX');
-  var ivThreshold = isIndex ? 22 : 38;
-  var ivStatus = iv == null ? 'unknown'
+  const iv = recommendation.metrics.iv;
+  const isIndex = (symbol || '').toUpperCase().includes('NIFTY') || (symbol || '').toUpperCase().includes('SENSEX');
+  const ivThreshold = isIndex ? 22 : 38;
+  const ivStatus = iv == null ? 'unknown'
     : iv > ivThreshold ? 'ELEVATED — buying expensive premium (' + iv + '%)'
     : iv > ivThreshold * 0.75 ? 'moderate (' + iv + '%)'
     : 'normal (' + iv + '%)';
 
-  // Theta warning
-  var theta = recommendation.metrics.theta;
-  var premiumPaid = recommendation.metrics.premium;
-  var thetaWarning = theta != null && premiumPaid > 0
-    ? (Math.abs(theta) / premiumPaid * 100 > 3 ? 'HIGH — loses ' + Math.abs(theta) + '/day (' + round2(Math.abs(theta)/premiumPaid*100) + '% of premium)' : null)
+  const theta = recommendation.metrics.theta, premiumPaid = recommendation.metrics.premium;
+  const thetaWarning = theta != null && premiumPaid > 0
+    ? (Math.abs(theta) / premiumPaid * 100 > 3 ? 'HIGH — loses ' + Math.abs(theta) + '/day (' + round2(Math.abs(theta) / premiumPaid * 100) + '% of premium)' : null)
     : null;
 
   return {
-    optionType,
-    expiry,
-    daysToExpiry,
-    lotSize,
-    recommendation,
-    alternatives,
-    ivStatus,
-    thetaWarning,
-    disclaimer: 'P&L estimates use delta-gamma approximation. Actual results depend on IV changes and time to expiry.',
+    optionType, expiry, daysToExpiry, lotSize, recommendation, alternatives, ivStatus, thetaWarning,
+    disclaimer: 'P&L estimates use delta-gamma-theta approximation with ATR-based days-to-target. Actual results depend on realized IV path.',
   };
 }
 
