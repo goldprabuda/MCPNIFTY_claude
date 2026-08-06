@@ -21,7 +21,10 @@ function authHeaders() {
 }
 
 async function postDhan(path, body) {
-  const res = await fetch(BASE + path, { method: 'POST', headers: authHeaders(), body: JSON.stringify(body) });
+  const res = await fetch(BASE + path, {
+    method: 'POST', headers: authHeaders(), body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),   // hard 15s timeout — a stalled request must not hang the cron loop
+  });
   const data = await res.json();
   if (!res.ok) throw new Error('Dhan ' + path + ' HTTP ' + res.status + ': ' + JSON.stringify(data));
   return data;
