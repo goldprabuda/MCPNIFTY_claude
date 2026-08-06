@@ -2,7 +2,7 @@
  * src/claude.js — narrative generation with 3-tier failover.
  *
  * Tier 1: Claude API (claude-sonnet-4-6)          ← ANTHROPIC_API_KEY
- * Tier 2: Gemini API (gemini-3.6-flash)            ← GEMINI_API_KEY
+ * Tier 2: Gemini API (gemini-2.0-flash)            ← GEMINI_API_KEY
  * Tier 3: Rule-based summary                       ← always works, no API needed
  *
  * The pipeline (signal, option advice, cache write, alerts) always completes
@@ -101,6 +101,7 @@ async function callClaude(userMsg) {
       system: SYSTEM_PROMPT,
       messages: [{ role: 'user', content: userMsg }],
     }),
+    signal: AbortSignal.timeout(15000),   // hard timeout — never let narrative gen hang the cron
   });
 
   const data = await res.json();
@@ -135,6 +136,7 @@ async function callGemini(userMsg) {
       contents: [{ role: 'user', parts: [{ text: userMsg }] }],
       generationConfig: { maxOutputTokens: 300, temperature: 0.3 },
     }),
+    signal: AbortSignal.timeout(15000),
   });
 
   const data = await res.json();
