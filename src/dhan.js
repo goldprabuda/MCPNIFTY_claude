@@ -1,14 +1,15 @@
 /**
  * src/dhan.js — DhanHQ Data API v2 client.
- * Requires env vars: DHAN_ACCESS_TOKEN, DHAN_CLIENT_ID
+ * Requires: DHAN_ACCESS_TOKEN, DHAN_CLIENT_ID
  *
- * Key fixes:
- *   - exchangeSegment and instrument are always uppercased (DH-905 prevention)
- *   - Rate limit retry: waits 2s, 4s, 6s on DH-904 before throwing
- *   - testHistorical() for the /testdhan Telegram command
+ * FIX: every fetch now has a hard 15s timeout via AbortSignal. Previously
+ * a single stalled network request could hang indefinitely, freezing the
+ * entire 8-scrip cron loop until the job's 10-minute kill switch fired.
+ * Now a stuck call fails fast and the loop moves on to the next scrip.
  */
 
 const BASE_URL = 'https://api.dhan.co/v2';
+const FETCH_TIMEOUT_MS = 15000;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 function headers() {
@@ -21,13 +22,28 @@ function headers() {
 
 async function postJSON(path, body, retries = 3, backoffMs = 2000) {
   for (let attempt = 1; attempt <= retries; attempt++) {
-    const res = await fetch(BASE_URL + path, { method: 'POST', headers: headers(), body: JSON.stringify(body) });
+    let res;
+    try {
+      res = await fetch(BASE_URL + path, {
+        method: 'POST', headers: headers(), body: JSON.stringify(body),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+    } catch (err) {
+      // Network error or timeout — retry with backoff instead of hanging
+      if (attempt === retries) throw new Error('Dhan ' + path + ' failed after ' + retries + ' attempts: ' + err.message);
+      const wait = backoffMs * attempt;
+      console.warn('[Dhan] ' + path + ' network error attempt ' + attempt + '/' + retries + ' (' + err.message + '), retrying in ' + wait + 'ms...');
+      await sleep(wait);
+      continue;
+    }
+
     if (res.status === 429) {
       const wait = backoffMs * attempt;
       console.warn('[Dhan] rate limit attempt ' + attempt + '/' + retries + ', waiting ' + wait + 'ms...');
       await sleep(wait);
       continue;
     }
+
     const data = await res.json();
     if (!res.ok) {
       console.error('[Dhan] failed body:', JSON.stringify(body));
@@ -65,7 +81,7 @@ async function testHistorical({ securityId, exchangeSegment, instrument }) {
   const fromDate = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
   const body     = { securityId: String(securityId), exchangeSegment: exchangeSegment.toUpperCase(), instrument: instrument.toUpperCase(), fromDate, toDate };
   console.log('[Dhan] testHistorical body:', JSON.stringify(body));
-  const res  = await fetch(BASE_URL + '/charts/historical', { method: 'POST', headers: headers(), body: JSON.stringify(body) });
+  const res  = await fetch(BASE_URL + '/charts/historical', { method: 'POST', headers: headers(), body: JSON.stringify(body), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   const data = await res.json();
   return { status: res.status, body: data, requestBody: body };
 }
