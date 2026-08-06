@@ -213,7 +213,13 @@ async function main() {
     const scrip = scrips[i];
     try {
       console.log('[' + scrip.symbol + '] starting...');
-      results.push(await analyzeOne(scrip, mode));
+      // Hard 60s ceiling per scrip — if internal timeouts somehow don't
+      // catch a hang, this guarantees the loop always moves on.
+      const result = await Promise.race([
+        analyzeOne(scrip, mode),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('analyzeOne timed out after 60s')), 60000)),
+      ]);
+      results.push(result);
       console.log('[' + scrip.symbol + '] done.');
     } catch (err) {
       console.error('[' + scrip.symbol + '] failed:', err.message);
