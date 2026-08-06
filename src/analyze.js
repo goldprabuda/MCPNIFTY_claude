@@ -14,7 +14,7 @@ const { logSignal, checkOpenTrades } = require('./tradeLog');
 const { runTradeChecklist }    = require('./tradeChecklist');
 const { isTradingDay, checkCircuitBreaker } = require('./marketGuard');
 const { applyCorrelationFilter } = require('./correlationGuard');
-const { rsi, vwap, volumeTrend } = require('./indicators');
+const { rsi, vwap, volumeTrend, atr } = require('./indicators');
 const { saveToCache }          = require('./cache');
 const { getOptionChainData }   = require('./optionChain');
 const { getOptionAdvice }      = require('./optionAdvisor');
@@ -102,22 +102,29 @@ async function analyzeOne(scrip, mode) {
   // Does NOT require the signal engine to have fired — users should always
   // see what option to consider, not only on rare 70%+ signal days.
   // `signalBased` flag distinguishes confirmed-signal vs direction-only.
+  // Always compute daily ATR — used for fallback option targets AND
+  // days-to-target estimation in the P&L calc (keeps option targets
+  // structurally consistent with the same ATR logic the signal engine uses).
+  const atrSeries = atr(daily, 14);
+  const dailyATR  = atrSeries[atrSeries.length - 1] || (structure.currentPrice * 0.01);
+
   signal.optionAdvice = null;
   if (optData.rawChain && structure.trend) {
     try {
-      // When signal fired: use signal's exact entry/stop/targets
-      // When not fired: derive conservative targets from SMC structure
       const dir = signal.fired ? signal.direction : (structure.trend === 'up' ? 'long' : 'short');
-      const liq  = structure.liquidity || {};
+      const liq = structure.liquidity || {};
+
+      // ATR-based fallback targets — same distances the signal engine itself
+      // uses (2.5x / 5x ATR for T1/T2, 1x ATR for SL) instead of arbitrary %.
       const t1 = signal.fired ? signal.t1
         : (dir === 'long' ? liq.eqhUnswept?.[0]?.price : liq.eqlUnswept?.[0]?.price)
-          || structure.currentPrice * (dir === 'long' ? 1.02 : 0.98);
+          || structure.currentPrice + (dir === 'long' ? 2.5 : -2.5) * dailyATR;
       const t2 = signal.fired ? signal.t2
         : (dir === 'long' ? liq.eqhUnswept?.[1]?.price : liq.eqlUnswept?.[1]?.price)
-          || structure.currentPrice * (dir === 'long' ? 1.04 : 0.96);
+          || structure.currentPrice + (dir === 'long' ? 5 : -5) * dailyATR;
       const sl = signal.fired ? signal.sl
         : (dir === 'long' ? structure.orderBlocks?.bullish?.bottom : structure.orderBlocks?.bearish?.top)
-          || structure.currentPrice * (dir === 'long' ? 0.985 : 1.015);
+          || structure.currentPrice - (dir === 'long' ? 1 : -1) * dailyATR;
 
       const advisorSignal = { fired: true, direction: dir, t1, t2, sl, rr: signal.rr || null };
       const advice = getOptionAdvice({
@@ -128,9 +135,10 @@ async function analyzeOne(scrip, mode) {
         daysToExpiry: optData.daysToExpiry,
         symbol:      scrip.symbol,
         lotSize:     scrip.lot_size || null,
+        dailyATR,
       });
       if (advice) {
-        advice.signalBased = signal.fired; // true = confirmed signal, false = SMC direction only
+        advice.signalBased = signal.fired;
         advice.smcDirection = structure.trend;
       }
       signal.optionAdvice = advice;
