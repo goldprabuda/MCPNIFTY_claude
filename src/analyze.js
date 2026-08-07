@@ -17,7 +17,7 @@ const { applyCorrelationFilter } = require('./correlationGuard');
 const { rsi, vwap, volumeTrend, atr } = require('./indicators');
 const { saveToCache }          = require('./cache');
 const { getOptionChainData }   = require('./optionChain');
-const { getOptionAdvice }      = require('./optionAdvisor');
+const { computeBothLadders }    = require('./optionAdvisor');
 
 const INTER_SCRIP_DELAY_MS = 3500;
 
@@ -111,37 +111,18 @@ async function analyzeOne(scrip, mode) {
   signal.optionAdvice = null;
   if (optData.rawChain && structure.trend) {
     try {
-      const dir = signal.fired ? signal.direction : (structure.trend === 'up' ? 'long' : 'short');
-      const liq = structure.liquidity || {};
-
-      // ATR-based fallback targets — same distances the signal engine itself
-      // uses (2.5x / 5x ATR for T1/T2, 1x ATR for SL) instead of arbitrary %.
-      const t1 = signal.fired ? signal.t1
-        : (dir === 'long' ? liq.eqhUnswept?.[0]?.price : liq.eqlUnswept?.[0]?.price)
-          || structure.currentPrice + (dir === 'long' ? 2.5 : -2.5) * dailyATR;
-      const t2 = signal.fired ? signal.t2
-        : (dir === 'long' ? liq.eqhUnswept?.[1]?.price : liq.eqlUnswept?.[1]?.price)
-          || structure.currentPrice + (dir === 'long' ? 5 : -5) * dailyATR;
-      const sl = signal.fired ? signal.sl
-        : (dir === 'long' ? structure.orderBlocks?.bullish?.bottom : structure.orderBlocks?.bearish?.top)
-          || structure.currentPrice - (dir === 'long' ? 1 : -1) * dailyATR;
-
-      const advisorSignal = { fired: true, direction: dir, t1, t2, sl, rr: signal.rr || null };
-      const advice = getOptionAdvice({
-        signal:      advisorSignal,
-        rawChain:    optData.rawChain,
-        currentPrice: structure.currentPrice,
-        expiry:      optData.expiry,
-        daysToExpiry: optData.daysToExpiry,
-        symbol:      scrip.symbol,
-        lotSize:     scrip.lot_size || null,
-        dailyATR,
+      // Computes BOTH bullish (CE) and bearish (PE) ladders at once — this
+      // is what makes the CE/PE toggle in the dashboard safe. Whichever
+      // side the user picks, the numbers were already fully calculated,
+      // never relabeled from the opposite direction.
+      const ladders = computeBothLadders({
+        signal, trend: structure.trend,
+        rawChain: optData.rawChain, currentPrice: structure.currentPrice,
+        expiry: optData.expiry, daysToExpiry: optData.daysToExpiry,
+        symbol: scrip.symbol, lotSize: scrip.lot_size || null, dailyATR,
+        orderBlocks: structure.orderBlocks, liquidity: structure.liquidity,
       });
-      if (advice) {
-        advice.signalBased = signal.fired;
-        advice.smcDirection = structure.trend;
-      }
-      signal.optionAdvice = advice;
+      signal.optionAdvice = ladders;  // { bullish, bearish, autoSide }
     } catch (err) {
       console.warn('[' + scrip.symbol + '] optionAdvisor:', err.message);
     }
@@ -175,7 +156,14 @@ async function analyzeOne(scrip, mode) {
   const narrative = await generateNarrative({ symbol: scrip.symbol, mode, structure });
   saveToCache(scrip.symbol, mode, { structure, narrative }).catch(err => console.warn('[' + scrip.symbol + '] cache:', err.message));
 
-  return { symbol: scrip.symbol, mode, narrative, signal, checklist };
+  return {
+    symbol: scrip.symbol, mode, narrative, signal, checklist,
+    currentPrice:    structure.currentPrice,
+    trend:           structure.trend,
+    orderBlocks:     structure.orderBlocks,
+    liquidity:       structure.liquidity,
+    premiumDiscount: structure.macroPremiumDiscount || structure.premiumDiscount,
+  };
 }
 
 async function main() {
