@@ -186,4 +186,60 @@ function getOptionAdvice(p) {
   };
 }
 
-module.exports = { getOptionAdvice, DEFAULT_LOT_SIZES };
+module.exports = { getOptionAdvice, computeBothLadders, DEFAULT_LOT_SIZES };
+
+/**
+ * computeBothLadders — computes BOTH a bullish (CE) and bearish (PE) ladder
+ * simultaneously, each with its own correctly-computed T1/T2/SL. This is
+ * what makes a CE/PE toggle in the UI safe: switching sides always shows
+ * a fully-recalculated set of numbers, never a relabeled mismatch.
+ *
+ * When the signal engine has actually fired, the matching side uses the
+ * exact fired T1/T2/SL (signalBased: true). The opposite side (and both
+ * sides when nothing has fired) falls back to the same ATR-based distances
+ * the signal engine itself uses, so every ladder is structurally consistent
+ * even when it's not the system's chosen direction.
+ *
+ * @param p.signal        — { fired, direction, t1, t2, sl } from the signal engine
+ * @param p.trend          — 'up' | 'down' — used to pick autoSide when signal hasn't fired
+ * @param p.rawChain, p.currentPrice, p.expiry, p.daysToExpiry, p.symbol, p.lotSize, p.dailyATR
+ * @param p.orderBlocks, p.liquidity — used for structural fallback targets (same as analyze.js)
+ */
+function computeBothLadders(p) {
+  const { signal, trend, rawChain, currentPrice, expiry, daysToExpiry, symbol, lotSize, dailyATR, orderBlocks, liquidity } = p;
+  if (!rawChain || !currentPrice || !dailyATR) return null;
+
+  const atr = dailyATR;
+
+  // Bullish (long/CE) ladder
+  const bullSignalFired = signal?.fired && signal.direction === 'long';
+  const bullT1 = bullSignalFired ? signal.t1 : (liquidity?.eqhUnswept?.[0]?.price || currentPrice + 2.5 * atr);
+  const bullT2 = bullSignalFired ? signal.t2 : (liquidity?.eqhUnswept?.[1]?.price || currentPrice + 5 * atr);
+  const bullSL = bullSignalFired ? signal.sl : (orderBlocks?.bullish?.bottom || currentPrice - 1 * atr);
+
+  const bullish = getOptionAdvice({
+    signal: { fired: true, direction: 'long', t1: bullT1, t2: bullT2, sl: bullSL, rr: bullSignalFired ? signal.rr : null },
+    rawChain, currentPrice, expiry, daysToExpiry, symbol, lotSize, dailyATR,
+  });
+  if (bullish) bullish.signalBased = bullSignalFired;
+
+  // Bearish (short/PE) ladder
+  const bearSignalFired = signal?.fired && signal.direction === 'short';
+  const bearT1 = bearSignalFired ? signal.t1 : (liquidity?.eqlUnswept?.[0]?.price || currentPrice - 2.5 * atr);
+  const bearT2 = bearSignalFired ? signal.t2 : (liquidity?.eqlUnswept?.[1]?.price || currentPrice - 5 * atr);
+  const bearSL = bearSignalFired ? signal.sl : (orderBlocks?.bearish?.top || currentPrice + 1 * atr);
+
+  const bearish = getOptionAdvice({
+    signal: { fired: true, direction: 'short', t1: bearT1, t2: bearT2, sl: bearSL, rr: bearSignalFired ? signal.rr : null },
+    rawChain, currentPrice, expiry, daysToExpiry, symbol, lotSize, dailyATR,
+  });
+  if (bearish) bearish.signalBased = bearSignalFired;
+
+  if (!bullish && !bearish) return null;
+
+  const autoSide = signal?.fired
+    ? (signal.direction === 'long' ? 'bullish' : 'bearish')
+    : (trend === 'up' ? 'bullish' : 'bearish');
+
+  return { bullish, bearish, autoSide };
+}
