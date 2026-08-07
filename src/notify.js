@@ -22,6 +22,14 @@ async function ntfy(topic, title, body, priority = 3) {
   if (!res.ok) console.error('[notify] ntfy failed:', await res.text());
 }
 
+
+// signal.optionAdvice is now { bullish, bearish, autoSide } — pick the side
+// the system's own direction agrees with for the Telegram alert text.
+function pickAutoAdvice(optionAdvice) {
+  if (!optionAdvice) return null;
+  return optionAdvice[optionAdvice.autoSide] || optionAdvice.bullish || optionAdvice.bearish || null;
+}
+
 function buildOptionBlock(advice) {
   if (!advice) return '';
   const r = advice.recommendation, m = r && r.metrics;
@@ -87,10 +95,10 @@ async function sendTradeAlert({ symbol, mode, signal, checklist, narrative }) {
     '',
     dimLine,
     chkLine,
-    buildOptionBlock(signal.optionAdvice),
+    buildOptionBlock(pickAutoAdvice(signal.optionAdvice)),
   ].filter(s => s !== null).join('\n');
 
-  const advice = signal.optionAdvice;
+  const advice = pickAutoAdvice(signal.optionAdvice);
   const ntfyBody = [
     symbol + ' ' + dir + ' ' + signal.confidence + '% | ' + (retest || 'no retest'),
     'Entry Rs.' + FMT(signal.entry?.low) + '-' + FMT(signal.entry?.high) + ' | SL Rs.' + FMT(signal.sl) + ' | T1 Rs.' + FMT(signal.t1) + ' (' + signal.rr + 'x)',
@@ -104,7 +112,7 @@ async function sendTradeAlert({ symbol, mode, signal, checklist, narrative }) {
 
 // Premarket digest — includes option suggestion even without active signal
 async function sendStructureDigest({ symbol, narrative, signal }) {
-  const advice = signal && signal.optionAdvice;
+  const advice = signal && pickAutoAdvice(signal.optionAdvice);
   const optBlock = advice ? buildOptionBlock(advice) : '';
   const text = symbol + ' - Premarket\n\n' + (narrative || 'No analysis available.') + optBlock;
   await tg(text, false);
