@@ -44,20 +44,32 @@ function getStrikeCandidates(oc, currentPrice, optionType) {
 // distance to a target, given its typical daily range (ATR)?
 // Capped between 1 day (fast/SL-hit case) and daysToExpiry (can't exceed expiry).
 
+// Returns { days, natural, beyondExpiry } — `days` is capped to daysToExpiry
+// for the decay calc, `natural` is the uncapped realistic estimate, and
+// `beyondExpiry` flags when the target would need more time than the option has left.
 function estimateDaysToTarget(distancePoints, dailyATR, daysToExpiry) {
-  if (!dailyATR || dailyATR <= 0) return 1;
-  const days = Math.round(Math.abs(distancePoints) / dailyATR);
-  return Math.max(1, Math.min(days, daysToExpiry || days));
+  if (!dailyATR || dailyATR <= 0) return { days: 1, natural: 1, beyondExpiry: false };
+  const natural = Math.max(1, Math.round(Math.abs(distancePoints) / dailyATR));
+  const dte = daysToExpiry || natural;
+  const beyondExpiry = natural > dte;
+  return { days: Math.min(natural, dte), natural, beyondExpiry };
 }
 
 // ── Realistic P&L with theta decay ────────────────────────────────────────────
 // value_change ≈ delta×ΔS + 0.5×gamma×ΔS²  (option's intrinsic/gamma response)
 //              + theta × daysHeld           (time decay cost — theta is negative)
-// Capped so you can never show a loss beyond the premium paid.
-
-function estimatePnL(absDelta, gamma, theta, premiumPaid, favorableMove, daysHeld) {
-  const deltaGammaMove = absDelta * favorableMove + 0.5 * (gamma || 0) * favorableMove * favorableMove;
-  const decayCost      = (theta || 0) * daysHeld;  // theta is negative → reduces value
+// If the move requires more days than are left before expiry, the FULL move
+// is not realistically reachable — cap the move itself to what the underlying's
+// own typical pace (ATR) could cover in the days actually remaining, rather
+// than crediting the full nominal target while under-charging for decay.
+function estimatePnL(absDelta, gamma, theta, premiumPaid, favorableMove, dayInfo, dailyATR) {
+  let effectiveMove = favorableMove;
+  if (dayInfo.beyondExpiry && dailyATR) {
+    const reachable = dailyATR * dayInfo.days;
+    effectiveMove = Math.sign(favorableMove) * Math.min(Math.abs(favorableMove), reachable);
+  }
+  const deltaGammaMove = absDelta * effectiveMove + 0.5 * (gamma || 0) * effectiveMove * effectiveMove;
+  const decayCost      = (theta || 0) * dayInfo.days;
   const raw = deltaGammaMove + decayCost;
   return Math.max(-premiumPaid, raw);
 }
@@ -89,13 +101,13 @@ function scoreLeg(leg, optionType, currentPrice, t1, t2, sl, dailyATR, daysToExp
   const moveToT2 = direction * (t2 - currentPrice);
   const moveToSL = direction * (sl - currentPrice);
 
-  const daysToT1 = estimateDaysToTarget(t1 - currentPrice, dailyATR, daysToExpiry);
-  const daysToT2 = estimateDaysToTarget(t2 - currentPrice, dailyATR, daysToExpiry);
-  const daysToSL = 1;  // stops typically hit fast — conservative 1-day decay assumption
+  const t1Days = estimateDaysToTarget(t1 - currentPrice, dailyATR, daysToExpiry);
+  const t2Days = estimateDaysToTarget(t2 - currentPrice, dailyATR, daysToExpiry);
+  const slDays = { days: 1, natural: 1, beyondExpiry: false };  // stops typically hit fast
 
-  const pnlAtT1 = estimatePnL(absDelta, gamma, theta, entryPremium, moveToT1, daysToT1);
-  const pnlAtT2 = estimatePnL(absDelta, gamma, theta, entryPremium, moveToT2, daysToT2);
-  const pnlAtSL = estimatePnL(absDelta, gamma, theta, entryPremium, moveToSL, daysToSL);
+  const pnlAtT1 = estimatePnL(absDelta, gamma, theta, entryPremium, moveToT1, t1Days, dailyATR);
+  const pnlAtT2 = estimatePnL(absDelta, gamma, theta, entryPremium, moveToT2, t2Days, dailyATR);
+  const pnlAtSL = estimatePnL(absDelta, gamma, theta, entryPremium, moveToSL, slDays, dailyATR);
 
   const spreadPct = (bid && ask && entryPremium) ? ((ask - bid) / entryPremium * 100) : null;
   const payoffRatio = pnlAtT1 / entryPremium;
@@ -110,7 +122,9 @@ function scoreLeg(leg, optionType, currentPrice, t1, t2, sl, dailyATR, daysToExp
     pnlAtT1Pct: round2(pnlAtT1 / entryPremium * 100),
     pnlAtT2Pct: round2(pnlAtT2 / entryPremium * 100),
     pnlAtSLPct: round2(pnlAtSL / entryPremium * 100),
-    daysToT1, daysToT2,   // exposed so UI can show "≈2 trading days to T1"
+    daysToT1: t1Days.days, daysToT2: t2Days.days,
+    t1NaturalDays: t1Days.natural, t2NaturalDays: t2Days.natural,
+    t1BeyondExpiry: t1Days.beyondExpiry, t2BeyondExpiry: t2Days.beyondExpiry,
     payoffRatio: round2(payoffRatio),
     spreadPct: spreadPct != null ? round2(spreadPct) : null,
   };
