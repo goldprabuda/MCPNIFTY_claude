@@ -1,20 +1,51 @@
 /**
- * api/oi-data.js — live option chain snapshot for the OI panel.
+ * api/oi-data.js — live option chain snapshot, wider strike depth + PCR trend.
  * GET /api/oi-data?symbol=NIFTY&key=SECRET
  *
- * IMPORTANT: this fetches Dhan LIVE on every call — it is NOT a stored
- * 5-minute history. "previous_oi" from Dhan represents the previous
- * session's close, not 5 minutes ago. True intraday 5-min OI-change
- * tracking would need a snapshot table written every 5 minutes, which
- * doesn't exist yet. This endpoint is honest about that in its response.
+ * Fetches Dhan LIVE on every call. Returns ±5 strikes around ATM (was ±2)
+ * with OI, change % (vs previous session close — Dhan doesn't expose
+ * intraday snapshots), delta, plus overall PCR/max-OI summary.
+ *
+ * PCR history: since we can't store 5-min snapshots without a new table,
+ * this endpoint also writes each fetch's PCR to a lightweight in-memory-safe
+ * Supabase table (oi_snapshots) so the frontend can show a real trend line
+ * instead of a single point. See oi_snapshots table in supabase-schema.sql.
  */
 const { getActiveWatchlist } = require('../src/supabase');
 const { getOptionChainData } = require('../src/optionChain');
 const { getDailyHistorical }  = require('../src/dhan');
+const { createClient } = require('@supabase/supabase-js');
 
 function getVal(obj, ...keys) { for (const k of keys) if (obj?.[k] != null) return obj[k]; return null; }
 function daysAgoISO(n) { const IST = 5.5*60*60*1000; return new Date(Date.now()+IST-n*864e5).toISOString().slice(0,10); }
 function todayISO() { const IST = 5.5*60*60*1000; return new Date(Date.now()+IST).toISOString().slice(0,10); }
+
+function sbClient() {
+  return createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
+}
+
+async function recordSnapshot(symbol, pcr, totalCE, totalPE) {
+  if (pcr == null) return;
+  try {
+    await sbClient().from('oi_snapshots').insert([{ symbol, pcr, total_ce_oi: totalCE, total_pe_oi: totalPE }]);
+  } catch (e) { console.warn('[oi-data] snapshot write failed (non-fatal):', e.message); }
+}
+
+async function getRecentSnapshots(symbol, limit = 8) {
+  try {
+    const { data, error } = await sbClient()
+      .from('oi_snapshots')
+      .select('pcr, total_ce_oi, total_pe_oi, created_at')
+      .eq('symbol', symbol)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) throw error;
+    return (data || []).reverse();  // oldest → newest for a left-to-right trend line
+  } catch (e) {
+    console.warn('[oi-data] snapshot read failed (non-fatal):', e.message);
+    return [];
+  }
+}
 
 module.exports = async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -33,7 +64,6 @@ module.exports = async (req, res) => {
     const scrip = watchlist.find(s => s.symbol === symbol);
     if (!scrip) return res.status(404).json({ error: symbol + ' not in watchlist' });
 
-    // Current price for ATM detection
     const candles = await getDailyHistorical({
       securityId: scrip.security_id, exchangeSegment: scrip.exchange_segment,
       instrument: scrip.instrument, fromDate: daysAgoISO(5), toDate: todayISO(),
@@ -42,9 +72,8 @@ module.exports = async (req, res) => {
     if (!currentPrice) return res.status(500).json({ error: 'Could not get current price' });
 
     const optData = await getOptionChainData(scrip, currentPrice);
-    if (!optData.rawChain) return res.status(500).json({ error: 'No option chain available (' + (optData.expiry ? 'expiry found but chain empty' : 'no expiry found') + ')' });
+    if (!optData.rawChain) return res.status(500).json({ error: 'No option chain available' });
 
-    // Find ATM + 4 nearest strikes
     const oc = optData.rawChain;
     const strikes = Object.entries(oc)
       .map(([k, v]) => ({ strike: parseFloat(k), ce: v.ce || {}, pe: v.pe || {} }))
@@ -54,7 +83,10 @@ module.exports = async (req, res) => {
     let atmIdx = 0, minDiff = Infinity;
     strikes.forEach((s, i) => { const d = Math.abs(s.strike - currentPrice); if (d < minDiff) { minDiff = d; atmIdx = i; } });
 
-    const nearby = strikes.slice(Math.max(0, atmIdx - 2), atmIdx + 3);
+    // Wider depth — ±5 strikes now instead of ±2
+    const nearby = strikes.slice(Math.max(0, atmIdx - 5), atmIdx + 6);
+
+    let maxCEOI = 0, maxCEStrike = null, maxPEOI = 0, maxPEStrike = null;
 
     const rows = nearby.map(s => {
       const ceOI = getVal(s.ce, 'oi', 'open_interest') || 0;
@@ -63,8 +95,12 @@ module.exports = async (req, res) => {
       const pePrevOI = getVal(s.pe, 'previous_oi') || 0;
       const ceChangePct = cePrevOI > 0 ? Math.round(((ceOI - cePrevOI) / cePrevOI) * 1000) / 10 : null;
       const peChangePct = pePrevOI > 0 ? Math.round(((peOI - pePrevOI) / pePrevOI) * 1000) / 10 : null;
-      const ceDelta = getVal(s.ce.greeks || {}, 'delta') ;
-      const peDelta = getVal(s.pe.greeks || {}, 'delta') ;
+      const ceDelta = getVal(s.ce.greeks || {}, 'delta');
+      const peDelta = getVal(s.pe.greeks || {}, 'delta');
+
+      if (ceOI > maxCEOI) { maxCEOI = ceOI; maxCEStrike = s.strike; }
+      if (peOI > maxPEOI) { maxPEOI = peOI; maxPEStrike = s.strike; }
+
       return {
         strike: s.strike, isATM: s.strike === strikes[atmIdx].strike,
         ceOI, ceChangePct, ceDelta: ceDelta != null ? Math.round(ceDelta*100)/100 : null,
@@ -72,13 +108,20 @@ module.exports = async (req, res) => {
       };
     });
 
+    // Record this fetch as a PCR snapshot (fire-and-forget) + read recent trend
+    recordSnapshot(symbol, optData.pcr, optData.totalCE, optData.totalPE).catch(()=>{});
+    const snapshots = await getRecentSnapshots(symbol, 8);
+
     return res.status(200).json({
       symbol, currentPrice, expiry: optData.expiry, daysToExpiry: optData.daysToExpiry,
       pcr: optData.pcr != null ? Math.round(optData.pcr*1000)/1000 : null,
       pcrRising: optData.pcrRising,
+      totalCE: optData.totalCE, totalPE: optData.totalPE,
+      maxCEStrike, maxCEOI, maxPEStrike, maxPEOI,
       strikes: rows,
+      pcrHistory: snapshots,
       fetchedAt: new Date().toISOString(),
-      _note: 'Live snapshot fetched on-demand. OI change % is vs previous trading session close, not 5-minute intraday history.',
+      _note: 'Live snapshot. OI change % vs previous session close (Dhan does not expose intraday snapshots). PCR history is our own recorded trend across refreshes.',
     });
 
   } catch (err) {
