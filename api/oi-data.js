@@ -72,7 +72,12 @@ module.exports = async (req, res) => {
     if (!currentPrice) return res.status(500).json({ error: 'Could not get current price' });
 
     const optData = await getOptionChainData(scrip, currentPrice);
-    if (!optData.rawChain) return res.status(500).json({ error: 'No option chain available' });
+    if (!optData.rawChain) {
+      return res.status(500).json({
+        error: 'No option chain available',
+        _diagnostic: { expiry: optData.expiry, daysToExpiry: optData.daysToExpiry, currentPrice },
+      });
+    }
 
     const oc = optData.rawChain;
     const strikes = Object.entries(oc)
