@@ -6,7 +6,9 @@
     "api/health.js":           { "maxDuration": 10 },
     "api/dashboard-data.js":   { "maxDuration": 15 },
     "api/dashboard.js":        { "maxDuration": 10 },
-    "api/chart-data.js": { "maxDuration": 20 }
+    "api/chart-data.js":       { "maxDuration": 20 },
+    "api/oi-data.js":          { "maxDuration": 20 },
+    "api/live-analyze.js":     { "maxDuration": 45 }
   },
   "routes": [
     { "handle": "filesystem" },
