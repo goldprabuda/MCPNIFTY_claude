@@ -84,8 +84,18 @@ async function analyzeOne(scrip, mode) {
 
   // Option chain
   let optData = { daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null, strikeOI: null, pcr: null, pcrRising: null, rawChain: null };
-  try { optData = await getOptionChainData(scrip, structure.currentPrice); }
-  catch (err) { console.warn('[' + scrip.symbol + '] optionChain:', err.message); }
+  try {
+    optData = await getOptionChainData(scrip, structure.currentPrice);
+    // Retry once if rawChain came back empty — this call runs after 3 other
+    // sequential Dhan calls in this same function, so it's the most exposed
+    // to colliding with a concurrent request from the frontend's separate
+    // OI panel fetch hitting Dhan's rate limit at the same moment.
+    if (!optData.rawChain) {
+      console.warn('[' + scrip.symbol + '] option chain empty, retrying once...');
+      await new Promise(r => setTimeout(r, 2000));
+      optData = await getOptionChainData(scrip, structure.currentPrice);
+    }
+  } catch (err) { console.warn('[' + scrip.symbol + '] optionChain:', err.message); }
 
   // OI direction
   let oiDirection = null;
