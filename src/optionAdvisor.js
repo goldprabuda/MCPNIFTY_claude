@@ -228,9 +228,18 @@ function computeBothLadders(p) {
 
   // Bullish (long/CE) ladder
   const bullSignalFired = signal?.fired && signal.direction === 'long';
-  const bullT1 = bullSignalFired ? signal.t1 : (liquidity?.eqhUnswept?.[0]?.price || currentPrice + 2.5 * atr);
-  const bullT2 = bullSignalFired ? signal.t2 : (liquidity?.eqhUnswept?.[1]?.price || currentPrice + 5 * atr);
+  let bullT1 = bullSignalFired ? signal.t1 : (liquidity?.eqhUnswept?.[0]?.price || currentPrice + 2.5 * atr);
+  let bullT2 = bullSignalFired ? signal.t2 : (liquidity?.eqhUnswept?.[1]?.price || currentPrice + 5 * atr);
   const bullSL = bullSignalFired ? signal.sl : (orderBlocks?.bullish?.bottom || currentPrice - 1 * atr);
+
+  // Safety check: T2 must always be farther than T1 for a bullish target.
+  // liquidity.eqhUnswept isn't guaranteed sorted nearest-first — if the
+  // structural "second" level is actually closer than the "first", swap
+  // them, or fall back to an ATR-extension past T1 if they're equal/invalid.
+  if (!bullSignalFired) {
+    if (bullT2 < bullT1) { const tmp = bullT1; bullT1 = bullT2; bullT2 = tmp; }
+    if (bullT2 <= bullT1) bullT2 = bullT1 + 2.5 * atr;
+  }
 
   const bullish = getOptionAdvice({
     signal: { fired: true, direction: 'long', t1: bullT1, t2: bullT2, sl: bullSL, rr: bullSignalFired ? signal.rr : null },
@@ -240,9 +249,15 @@ function computeBothLadders(p) {
 
   // Bearish (short/PE) ladder
   const bearSignalFired = signal?.fired && signal.direction === 'short';
-  const bearT1 = bearSignalFired ? signal.t1 : (liquidity?.eqlUnswept?.[0]?.price || currentPrice - 2.5 * atr);
-  const bearT2 = bearSignalFired ? signal.t2 : (liquidity?.eqlUnswept?.[1]?.price || currentPrice - 5 * atr);
+  let bearT1 = bearSignalFired ? signal.t1 : (liquidity?.eqlUnswept?.[0]?.price || currentPrice - 2.5 * atr);
+  let bearT2 = bearSignalFired ? signal.t2 : (liquidity?.eqlUnswept?.[1]?.price || currentPrice - 5 * atr);
   const bearSL = bearSignalFired ? signal.sl : (orderBlocks?.bearish?.top || currentPrice + 1 * atr);
+
+  // Same safety check, mirrored — T2 must be farther DOWN than T1 for a bearish target.
+  if (!bearSignalFired) {
+    if (bearT2 > bearT1) { const tmp = bearT1; bearT1 = bearT2; bearT2 = tmp; }
+    if (bearT2 >= bearT1) bearT2 = bearT1 - 2.5 * atr;
+  }
 
   const bearish = getOptionAdvice({
     signal: { fired: true, direction: 'short', t1: bearT1, t2: bearT2, sl: bearSL, rr: bearSignalFired ? signal.rr : null },
