@@ -201,7 +201,83 @@ function getOptionAdvice(p) {
   };
 }
 
-module.exports = { getOptionAdvice, computeBothLadders, DEFAULT_LOT_SIZES };
+// ── Scalp mode ─────────────────────────────────────────────────────────────
+//
+// For a 5-10 point scalp in the OPTION PREMIUM itself, delta-gamma-theta
+// modeling is unnecessary complexity — over a few minutes, decay is
+// negligible and the target IS the exact number, not an approximation of
+// where the underlying might go. This is direct, exact arithmetic on the
+// real ask price: no modeling, no assumptions, just the real numbers.
+
+const SCALP_T1_POINTS = 5;
+const SCALP_T2_POINTS = 10;
+const SCALP_SL_POINTS = 5;   // symmetric with T1 — 1:1 R:R at T1, 2:1 at T2
+
+/**
+ * @param p.rawChain, p.currentPrice, p.expiry, p.daysToExpiry, p.symbol, p.lotSize
+ * @param p.direction — 'long' (CE) | 'short' (PE)
+ */
+function computeScalpAdvice(p) {
+  const { rawChain, currentPrice, expiry, daysToExpiry, symbol, lotSize, direction } = p;
+  if (!rawChain || !currentPrice) return null;
+
+  const optionType = direction === 'long' ? 'CE' : 'PE';
+  const strikes = getStrikeCandidates(rawChain, currentPrice, optionType);
+  if (!strikes.length) return null;
+
+  // ATM is preferred for scalping — highest delta means fastest point-for-point
+  // response to the underlying, which is what a tight scalp needs.
+  const atmCandidate = strikes[0];
+  const leg = optionType === 'CE' ? atmCandidate.ce : atmCandidate.pe;
+  if (!leg) return null;
+
+  const ask   = getVal(leg, 'top_ask_price', 'askPrice', 'ask', 'ASK');
+  const bid   = getVal(leg, 'top_bid_price', 'bidPrice', 'bid', 'BID');
+  const ltp   = getVal(leg, 'last_price', 'ltp', 'lastPrice', 'lastTradedPrice', 'LTP');
+  const delta = getVal(leg.greeks || {}, 'delta', 'Delta');
+  const entry = ask || ltp;
+  if (!entry || entry <= 0) return null;
+
+  const spreadPct = (bid && ask) ? round2(((ask - bid) / entry) * 100) : null;
+  const lot = lotSize || 1;
+
+  // Exact arithmetic — no approximation, this IS the target
+  const t1 = round2(entry + SCALP_T1_POINTS);
+  const t2 = round2(entry + SCALP_T2_POINTS);
+  const sl = round2(Math.max(0.05, entry - SCALP_SL_POINTS));
+
+  return {
+    optionType,
+    strike: atmCandidate.strike,
+    expiry, daysToExpiry, lotSize: lot,
+    entry: round2(entry), bid: round2(bid), ask: round2(ask),
+    delta: delta != null ? round2(delta) : null,
+    spreadPct,
+    t1, t2, sl,
+    gainAtT1Points: SCALP_T1_POINTS, gainAtT1Rs: round2(SCALP_T1_POINTS * lot), gainAtT1Pct: round2((SCALP_T1_POINTS / entry) * 100),
+    gainAtT2Points: SCALP_T2_POINTS, gainAtT2Rs: round2(SCALP_T2_POINTS * lot), gainAtT2Pct: round2((SCALP_T2_POINTS / entry) * 100),
+    lossAtSLPoints: -SCALP_SL_POINTS, lossAtSLRs: round2(-SCALP_SL_POINTS * lot), lossAtSLPct: round2((-SCALP_SL_POINTS / entry) * 100),
+    liquidityWarning: spreadPct != null && spreadPct > 2
+      ? 'Wide spread (' + spreadPct.toFixed(1) + '%) — scalping needs tight spreads, slippage risk is high here'
+      : null,
+  };
+}
+
+/**
+ * Computes scalp ladders for BOTH directions at once, mirroring computeBothLadders.
+ */
+function computeScalpBothSides(p) {
+  const { signal, trend } = p;
+  const bullish = computeScalpAdvice({ ...p, direction: 'long' });
+  const bearish = computeScalpAdvice({ ...p, direction: 'short' });
+  if (!bullish && !bearish) return null;
+  const autoSide = signal?.fired
+    ? (signal.direction === 'long' ? 'bullish' : 'bearish')
+    : (trend === 'up' ? 'bullish' : 'bearish');
+  return { bullish, bearish, autoSide };
+}
+
+module.exports = { getOptionAdvice, computeBothLadders, computeScalpBothSides, DEFAULT_LOT_SIZES };
 
 /**
  * computeBothLadders — computes BOTH a bullish (CE) and bearish (PE) ladder
