@@ -17,7 +17,7 @@ const { applyCorrelationFilter } = require('./correlationGuard');
 const { rsi, vwap, volumeTrend, atr } = require('./indicators');
 const { saveToCache }          = require('./cache');
 const { getOptionChainData }   = require('./optionChain');
-const { computeBothLadders }    = require('./optionAdvisor');
+const { computeBothLadders, computeScalpBothSides } = require('./optionAdvisor');
 
 const INTER_SCRIP_DELAY_MS = 3500;
 
@@ -119,6 +119,7 @@ async function analyzeOne(scrip, mode) {
   const dailyATR  = atrSeries[atrSeries.length - 1] || (structure.currentPrice * 0.01);
 
   signal.optionAdvice = null;
+  signal.scalpAdvice  = null;
   if (optData.rawChain && structure.trend) {
     try {
       // Computes BOTH bullish (CE) and bearish (PE) ladders at once — this
@@ -135,6 +136,19 @@ async function analyzeOne(scrip, mode) {
       signal.optionAdvice = ladders;  // { bullish, bearish, autoSide }
     } catch (err) {
       console.warn('[' + scrip.symbol + '] optionAdvisor:', err.message);
+    }
+
+    try {
+      // Scalp mode — exact 5/10-point premium targets, no approximation.
+      const scalp = computeScalpBothSides({
+        signal, trend: structure.trend,
+        rawChain: optData.rawChain, currentPrice: structure.currentPrice,
+        expiry: optData.expiry, daysToExpiry: optData.daysToExpiry,
+        symbol: scrip.symbol, lotSize: scrip.lot_size || null,
+      });
+      signal.scalpAdvice = scalp;  // { bullish, bearish, autoSide }
+    } catch (err) {
+      console.warn('[' + scrip.symbol + '] scalpAdvisor:', err.message);
     }
   }
 
