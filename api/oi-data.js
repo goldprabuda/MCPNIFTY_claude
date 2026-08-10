@@ -15,6 +15,7 @@ const { getActiveWatchlist } = require('../src/supabase');
 const { getOptionChainData } = require('../src/optionChain');
 const { getDailyHistorical }  = require('../src/dhan');
 const { createClient } = require('@supabase/supabase-js');
+const { recordStrikeSnapshots } = require('../src/oiSnapshotStore');
 
 function getVal(obj, ...keys) { for (const k of keys) if (obj?.[k] != null) return obj[k]; return null; }
 function daysAgoISO(n) { const IST = 5.5*60*60*1000; return new Date(Date.now()+IST-n*864e5).toISOString().slice(0,10); }
@@ -115,6 +116,7 @@ module.exports = async (req, res) => {
 
     // Record this fetch as a PCR snapshot (fire-and-forget) + read recent trend
     recordSnapshot(symbol, optData.pcr, optData.totalCE, optData.totalPE).catch(()=>{});
+    recordStrikeSnapshots(symbol, nearby.map(s => ({ strike: s.strike, ce: s.ce, pe: s.pe }))).catch(()=>{});
     const snapshots = await getRecentSnapshots(symbol, 8);
 
     return res.status(200).json({
