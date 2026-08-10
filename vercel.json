@@ -2,13 +2,15 @@
   "version": 2,
   "name": "smc-watchlist-bot",
   "functions": {
-    "api/telegram-webhook.js": { "maxDuration": 30 },
-    "api/health.js":           { "maxDuration": 10 },
-    "api/dashboard-data.js":   { "maxDuration": 15 },
-    "api/dashboard.js":        { "maxDuration": 10 },
-    "api/chart-data.js":       { "maxDuration": 20 },
-    "api/oi-data.js":          { "maxDuration": 20 },
-    "api/live-analyze.js":     { "maxDuration": 45 }
+    "api/telegram-webhook.js":     { "maxDuration": 30 },
+    "api/health.js":               { "maxDuration": 10 },
+    "api/dashboard-data.js":       { "maxDuration": 15 },
+    "api/dashboard.js":            { "maxDuration": 10 },
+    "api/chart-data.js":           { "maxDuration": 20 },
+    "api/oi-data.js":              { "maxDuration": 20 },
+    "api/live-analyze.js":         { "maxDuration": 45 },
+    "api/oi-snapshot-capture.js":  { "maxDuration": 20 },
+    "api/oi-history.js":           { "maxDuration": 10 }
   },
   "routes": [
     { "handle": "filesystem" },
