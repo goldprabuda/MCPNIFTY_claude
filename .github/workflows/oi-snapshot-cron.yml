@@ -1,0 +1,30 @@
+name: OI Snapshot Capture
+
+# Runs every 5 minutes during NSE/BSE market hours (9:15-15:30 IST = 3:45-10:00 UTC).
+# GitHub Actions cron does not guarantee exact timing (queue delays are common,
+# especially on the free tier) — treat this as "roughly every 5 minutes,"
+# not a precise clock. Combined with the dashboard's own opportunistic
+# capture (every time it's open), this gives solid baseline coverage.
+on:
+  schedule:
+    - cron: '*/5 3-10 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Capture NIFTY
+        run: |
+          curl -s "https://mcpnifty-claude.vercel.app/api/oi-snapshot-capture?symbol=NIFTY&key=${{ secrets.DASHBOARD_SECRET }}"
+      - name: Wait (rate limit spacing)
+        run: sleep 4
+      - name: Capture BANKNIFTY
+        run: |
+          curl -s "https://mcpnifty-claude.vercel.app/api/oi-snapshot-capture?symbol=BANKNIFTY&key=${{ secrets.DASHBOARD_SECRET }}"
+      - name: Wait (rate limit spacing)
+        run: sleep 4
+      - name: Capture SENSEX
+        run: |
+          curl -s "https://mcpnifty-claude.vercel.app/api/oi-snapshot-capture?symbol=SENSEX&key=${{ secrets.DASHBOARD_SECRET }}"
