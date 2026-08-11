@@ -22,12 +22,14 @@ async function recordStrikeSnapshots(symbol, nearbyStrikes) {
   if (!nearbyStrikes || !nearbyStrikes.length) return;
   const rows = [];
   for (const s of nearbyStrikes) {
-    const ceOI  = getVal(s.ce, 'oi', 'open_interest');
-    const ceLtp = getVal(s.ce, 'last_price', 'ltp', 'lastPrice', 'lastTradedPrice');
-    const peOI  = getVal(s.pe, 'oi', 'open_interest');
-    const peLtp = getVal(s.pe, 'last_price', 'ltp', 'lastPrice', 'lastTradedPrice');
-    if (ceOI != null) rows.push({ symbol, strike: s.strike, option_type: 'CE', oi: ceOI, ltp: ceLtp });
-    if (peOI != null) rows.push({ symbol, strike: s.strike, option_type: 'PE', oi: peOI, ltp: peLtp });
+    const ceOI    = getVal(s.ce, 'oi', 'open_interest');
+    const ceLtp   = getVal(s.ce, 'last_price', 'ltp', 'lastPrice', 'lastTradedPrice');
+    const ceDelta = getVal(s.ce.greeks || {}, 'delta', 'Delta');
+    const peOI    = getVal(s.pe, 'oi', 'open_interest');
+    const peLtp   = getVal(s.pe, 'last_price', 'ltp', 'lastPrice', 'lastTradedPrice');
+    const peDelta = getVal(s.pe.greeks || {}, 'delta', 'Delta');
+    if (ceOI != null) rows.push({ symbol, strike: s.strike, option_type: 'CE', oi: ceOI, ltp: ceLtp, delta: ceDelta });
+    if (peOI != null) rows.push({ symbol, strike: s.strike, option_type: 'PE', oi: peOI, ltp: peLtp, delta: peDelta });
   }
   if (!rows.length) return;
   try {
@@ -48,7 +50,7 @@ async function getStrikeHistory(symbol, strike, optionType) {
   try {
     const { data, error } = await sbClient()
       .from('oi_strike_snapshots')
-      .select('oi, ltp, created_at')
+      .select('oi, ltp, delta, created_at')
       .eq('symbol', symbol)
       .eq('strike', strike)
       .eq('option_type', optionType)
@@ -63,4 +65,34 @@ async function getStrikeHistory(symbol, strike, optionType) {
   }
 }
 
-module.exports = { recordStrikeSnapshots, getStrikeHistory };
+/**
+ * Reads today's history for a strike, BOTH legs (CE + PE) combined into one
+ * timeline, matched by timestamp (CE and PE snapshots recorded in the same
+ * capture round share the same created_at, since they come from one insert).
+ * Also computes local PCR (PE OI / CE OI) at that strike per snapshot.
+ */
+async function getCombinedStrikeHistory(symbol, strike) {
+  const [ceRows, peRows] = await Promise.all([
+    getStrikeHistory(symbol, strike, 'CE'),
+    getStrikeHistory(symbol, strike, 'PE'),
+  ]);
+
+  // Index PE rows by exact timestamp for fast lookup while merging
+  const peByTime = {};
+  peRows.forEach(r => { peByTime[r.created_at] = r; });
+
+  const merged = ceRows.map(ce => {
+    const pe = peByTime[ce.created_at] || null;
+    const localPCR = (pe?.oi != null && ce.oi > 0) ? Math.round((pe.oi / ce.oi) * 1000) / 1000 : null;
+    return {
+      time: ce.created_at,
+      ce: { oi: ce.oi, ltp: ce.ltp, delta: ce.delta },
+      pe: pe ? { oi: pe.oi, ltp: pe.ltp, delta: pe.delta } : { oi: null, ltp: null, delta: null },
+      localPCR,
+    };
+  });
+
+  return merged;
+}
+
+module.exports = { recordStrikeSnapshots, getStrikeHistory, getCombinedStrikeHistory };
