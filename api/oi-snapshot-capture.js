@@ -11,7 +11,12 @@
 const { getActiveWatchlist } = require('../src/supabase');
 const { getOptionChainData } = require('../src/optionChain');
 const { getDailyHistorical }  = require('../src/dhan');
-const { recordStrikeSnapshots } = require('../src/oiSnapshotStore');
+let recordStrikeSnapshots = async () => {};
+try {
+  ({ recordStrikeSnapshots } = require('../src/oiSnapshotStore'));
+} catch (e) {
+  console.warn('[oi-snapshot-capture] oiSnapshotStore module not available:', e.message);
+}
 
 function daysAgoISO(n) { const IST = 5.5*60*60*1000; return new Date(Date.now()+IST-n*864e5).toISOString().slice(0,10); }
 function todayISO() { const IST = 5.5*60*60*1000; return new Date(Date.now()+IST).toISOString().slice(0,10); }
