@@ -10,7 +10,8 @@
     "api/oi-data.js":              { "maxDuration": 20 },
     "api/live-analyze.js":         { "maxDuration": 45 },
     "api/oi-snapshot-capture.js":  { "maxDuration": 20 },
-    "api/oi-history.js":           { "maxDuration": 10 }
+    "api/oi-history.js":           { "maxDuration": 10 },
+    "api/oi-strike-history.js":    { "maxDuration": 10 }
   },
   "routes": [
     { "handle": "filesystem" },
