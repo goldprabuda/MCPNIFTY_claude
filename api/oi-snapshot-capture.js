@@ -37,6 +37,7 @@ module.exports = async (req, res) => {
     if (!currentPrice) return res.status(500).json({ error: 'Could not get current price' });
 
     const optData = await getOptionChainData(scrip, currentPrice);
+    const atmPrice = optData.underlyingLTP || currentPrice;
     if (!optData.rawChain) return res.status(500).json({ error: 'No option chain available' });
 
     const oc = optData.rawChain;
@@ -46,7 +47,7 @@ module.exports = async (req, res) => {
       .sort((a, b) => a.strike - b.strike);
 
     let atmIdx = 0, minDiff = Infinity;
-    strikes.forEach((s, i) => { const d = Math.abs(s.strike - currentPrice); if (d < minDiff) { minDiff = d; atmIdx = i; } });
+    strikes.forEach((s, i) => { const d = Math.abs(s.strike - atmPrice); if (d < minDiff) { minDiff = d; atmIdx = i; } });
     const nearby = strikes.slice(Math.max(0, atmIdx - 5), atmIdx + 6);
 
     await recordStrikeSnapshots(symbol, nearby);
