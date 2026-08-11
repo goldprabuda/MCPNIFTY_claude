@@ -118,6 +118,12 @@ async function analyzeOne(scrip, mode) {
   const atrSeries = atr(daily, 14);
   const dailyATR  = atrSeries[atrSeries.length - 1] || (structure.currentPrice * 0.01);
 
+  // CRITICAL: use the option chain's own live underlying price for ATM/strike
+  // selection, NOT the daily candle's close. The daily close can lag the real
+  // market by minutes during active trading — exactly the staleness that was
+  // showing a wrong strike as "ATM" when the market had already moved on.
+  const livePrice = optData.underlyingLTP || structure.currentPrice;
+
   signal.optionAdvice = null;
   signal.scalpAdvice  = null;
   if (optData.rawChain && structure.trend) {
@@ -128,7 +134,7 @@ async function analyzeOne(scrip, mode) {
       // never relabeled from the opposite direction.
       const ladders = computeBothLadders({
         signal, trend: structure.trend,
-        rawChain: optData.rawChain, currentPrice: structure.currentPrice,
+        rawChain: optData.rawChain, currentPrice: livePrice,
         expiry: optData.expiry, daysToExpiry: optData.daysToExpiry,
         symbol: scrip.symbol, lotSize: scrip.lot_size || null, dailyATR,
         orderBlocks: structure.orderBlocks, liquidity: structure.liquidity,
@@ -142,7 +148,7 @@ async function analyzeOne(scrip, mode) {
       // Scalp mode — exact 5/10-point premium targets, no approximation.
       const scalp = computeScalpBothSides({
         signal, trend: structure.trend,
-        rawChain: optData.rawChain, currentPrice: structure.currentPrice,
+        rawChain: optData.rawChain, currentPrice: livePrice,
         expiry: optData.expiry, daysToExpiry: optData.daysToExpiry,
         symbol: scrip.symbol, lotSize: scrip.lot_size || null,
       });
