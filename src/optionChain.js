@@ -78,7 +78,7 @@ async function getOptionChainData(scrip, currentPrice) {
     const daysToExpiry = daysTo(expiry);
     const expiryStr = expiry ? expiry.toISOString().slice(0, 10) : null;
 
-    if (!expiryStr) return { expiry: null, daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null, strikeOI: null, pcr: null, pcrRising: null, rawChain: null };
+    if (!expiryStr) return { expiry: null, daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null, strikeOI: null, pcr: null, pcrRising: null, rawChain: null, underlyingLTP: null };
 
     const resp = await postDhan('/optionchain', {
       UnderlyingScrip: Number(scrip.security_id),
@@ -90,7 +90,7 @@ async function getOptionChainData(scrip, currentPrice) {
     const oc = resp?.data?.oc;
     if (!oc) {
       console.warn('[optionChain] ' + scrip.symbol + ': no oc in response');
-      return { expiry: expiryStr, daysToExpiry, ivAtm: null, bidAskSpreadPct: null, strikeOI: null, pcr: null, pcrRising: null, rawChain: null };
+      return { expiry: expiryStr, daysToExpiry, ivAtm: null, bidAskSpreadPct: null, strikeOI: null, pcr: null, pcrRising: null, rawChain: null, underlyingLTP: null };
     }
 
     const atm = findATMFromOC(oc, priceForATM);
@@ -110,11 +110,11 @@ async function getOptionChainData(scrip, currentPrice) {
 
     if (atm) console.log('[optionChain] ' + scrip.symbol + ' ATM=' + atm.strikePrice + ' expiry=' + expiryStr + ' iv=' + (ivAtm ? ivAtm.toFixed(1) : '?') + '% PCR=' + (pcr ? pcr.toFixed(2) : '?') + ' rising=' + pcrRising);
 
-    return { expiry: expiryStr, daysToExpiry, ivAtm, bidAskSpreadPct, strikeOI, pcr, pcrRising, totalCE, totalPE, rawChain: oc };
+    return { expiry: expiryStr, daysToExpiry, ivAtm, bidAskSpreadPct, strikeOI, pcr, pcrRising, totalCE, totalPE, rawChain: oc, underlyingLTP: priceForATM };
 
   } catch (err) {
     console.warn('[optionChain] ' + scrip.symbol + ' failed (non-fatal):', err.message);
-    return { expiry: null, daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null, strikeOI: null, pcr: null, pcrRising: null, rawChain: null };
+    return { expiry: null, daysToExpiry: null, ivAtm: null, bidAskSpreadPct: null, strikeOI: null, pcr: null, pcrRising: null, rawChain: null, underlyingLTP: null };
   }
 }
 
