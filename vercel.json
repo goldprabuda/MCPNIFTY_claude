@@ -13,7 +13,8 @@
     "api/oi-history.js":           { "maxDuration": 10 },
     "api/oi-strike-history.js":    { "maxDuration": 10 },
     "api/oi-flow-history.js":      { "maxDuration": 10 },
-    "api/oi-snapshot-status.js":   { "maxDuration": 30 }
+    "api/oi-snapshot-status.js":   { "maxDuration": 30 },
+    "api/live-prices.js":          { "maxDuration": 30 }
   },
   "routes": [
     { "handle": "filesystem" },
