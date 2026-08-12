@@ -1,12 +1,7 @@
 /**
  * api/live-prices.js — fast, lightweight live price fetch for ALL active
- * scrips. Used by the tab bar so prices are never stuck on a stale cron
- * cache value — this bypasses the cache entirely and does the minimum
- * work needed: fetch option chain, extract the live underlying price.
- * No signal engine, no narrative, no checklist — just prices, fast.
- *
+ * scrips. Bypasses the stale cron cache entirely — just prices, fast.
  * GET /api/live-prices?key=SECRET
- * Returns: { ok, prices: { NIFTY: 24275, BANKNIFTY: 57446, SENSEX: 78154 } }
  */
 const { getActiveWatchlist } = require('../src/supabase');
 const { getOptionChainData } = require('../src/optionChain');
@@ -27,8 +22,6 @@ module.exports = async (req, res) => {
     const prices = {};
     const errors = {};
 
-    // Sequential with small spacing — same rate-limit courtesy as elsewhere.
-    // With only 3 indices this completes in a few seconds.
     for (const scrip of watchlist) {
       try {
         const candles = await getDailyHistorical({
