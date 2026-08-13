@@ -2,12 +2,8 @@
  * src/dhan.js — DhanHQ Data API v2 client.
  * Requires: DHAN_ACCESS_TOKEN, DHAN_CLIENT_ID
  *
- * FIX (Aug 2026): Dhan tightened validation on /charts/historical and
- * /charts/intraday — requests now need expiryCode and oi explicitly
- * present in the body, even though docs describe them as "optional".
- * Omitting them now returns DH-905 "Missing required fields" on every
- * request, for every symbol — confirmed as a known issue other Dhan API
- * users hit around June 2026, not specific to this codebase.
+ * expiryCode and oi must be explicitly present in chart requests —
+ * omitting them returns DH-905 "Missing required fields".
  */
 
 const BASE_URL = 'https://api.dhan.co/v2';
@@ -61,7 +57,11 @@ function normalizeCandles(raw) {
   const n = (open || []).length;
   const candles = [];
   for (let i = 0; i < n; i++) {
-    candles.push({ open: open[i], high: high[i], low: low[i], close: close[i], volume: volume ? volume[i] : 0, timestamp: timestamp ? timestamp[i] : null });
+    candles.push({
+      open: open[i], high: high[i], low: low[i], close: close[i],
+      volume: volume ? volume[i] : 0,
+      timestamp: timestamp ? timestamp[i] : null,
+    });
   }
   return candles;
 }
@@ -71,9 +71,10 @@ async function getDailyHistorical({ securityId, exchangeSegment, instrument, fro
     securityId: String(securityId),
     exchangeSegment: exchangeSegment.toUpperCase(),
     instrument: instrument.toUpperCase(),
-    expiryCode: 0,      // now required explicitly, even for non-derivative instruments
-    oi: false,          // now required explicitly
-    fromDate, toDate,
+    expiryCode: 0,
+    oi: false,
+    fromDate,
+    toDate,
   };
   console.log('[Dhan] historical ' + body.instrument + '/' + body.exchangeSegment + ' id=' + securityId + ' ' + fromDate + '->' + toDate);
   return normalizeCandles(await postJSON('/charts/historical', body));
@@ -85,8 +86,9 @@ async function getIntraday({ securityId, exchangeSegment, instrument, interval =
     exchangeSegment: exchangeSegment.toUpperCase(),
     instrument: instrument.toUpperCase(),
     interval: String(interval),
-    oi: false,          // now required explicitly
-    fromDate, toDate,
+    oi: false,
+    fromDate,
+    toDate,
   };
   console.log('[Dhan] intraday ' + body.instrument + '/' + body.exchangeSegment + ' id=' + securityId + ' ' + interval + 'm');
   return normalizeCandles(await postJSON('/charts/intraday', body));
@@ -101,10 +103,14 @@ async function testHistorical({ securityId, exchangeSegment, instrument }) {
     instrument: instrument.toUpperCase(),
     expiryCode: 0,
     oi: false,
-    fromDate, toDate,
+    fromDate,
+    toDate,
   };
   console.log('[Dhan] testHistorical body:', JSON.stringify(body));
-  const res  = await fetch(BASE_URL + '/charts/historical', { method: 'POST', headers: headers(), body: JSON.stringify(body), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  const res  = await fetch(BASE_URL + '/charts/historical', {
+    method: 'POST', headers: headers(), body: JSON.stringify(body),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   const data = await res.json();
   return { status: res.status, body: data, requestBody: body };
 }
