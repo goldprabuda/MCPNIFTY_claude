@@ -1,6 +1,9 @@
 /**
  * api/health.js — service connectivity check.
- * GET /api/health → JSON with status of Supabase, Telegram, Dhan.
+ * FIX: was missing Cache-Control headers, so Vercel's edge network was
+ * serving a frozen snapshot from the very first request indefinitely,
+ * completely disconnected from actual live status. Caused a long chase
+ * of a "Dhan token expired" that was actually already fixed.
  */
 const { createClient } = require('@supabase/supabase-js');
 
@@ -27,6 +30,7 @@ async function checkDhan() {
   try {
     const res = await fetch('https://api.dhan.co/v2/profile', {
       headers: { 'access-token': process.env.DHAN_ACCESS_TOKEN, 'client-id': process.env.DHAN_CLIENT_ID },
+      signal: AbortSignal.timeout(10000),
     });
     if (res.status === 200) return { ok: true };
     if (res.status === 401) return { ok: false, reason: 'token expired (DH-901) — renew at https://auth.dhan.co' };
@@ -35,6 +39,13 @@ async function checkDhan() {
 }
 
 module.exports = async (req, res) => {
+  // Critical fix — force every request to actually re-check, never cache
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Vercel-CDN-Cache-Control', 'no-store');
+
   const [supabase, telegram, dhan] = await Promise.all([checkSupabase(), checkTelegram(), checkDhan()]);
   const allOk = supabase.ok && telegram.ok && dhan.ok;
   const envVarsSet = ['DHAN_ACCESS_TOKEN','DHAN_CLIENT_ID','ANTHROPIC_API_KEY','SUPABASE_URL',
