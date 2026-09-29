@@ -2,24 +2,24 @@
   "version": 2,
   "name": "smc-watchlist-bot",
   "functions": {
-    "api/telegram-webhook.js":     { "maxDuration": 30 },
-    "api/health.js":               { "maxDuration": 10 },
-    "api/dashboard-data.js":       { "maxDuration": 15 },
-    "api/dashboard.js":            { "maxDuration": 10 },
-    "api/chart-data.js":           { "maxDuration": 20 },
-    "api/oi-data.js":              { "maxDuration": 20 },
-    "api/live-analyze.js":         { "maxDuration": 45 },
-    "api/oi-snapshot-capture.js":  { "maxDuration": 20 },
-    "api/oi-history.js":           { "maxDuration": 10 },
-    "api/oi-strike-history.js":    { "maxDuration": 10 },
-    "api/oi-flow-history.js":      { "maxDuration": 10 },
-    "api/oi-snapshot-status.js":   { "maxDuration": 30 },
-    "api/live-prices.js":          { "maxDuration": 30 }
+    "api/telegram-webhook.js": { "maxDuration": 30 },
+    "api/health.js":           { "maxDuration": 10 },
+    "api/dashboard-data.js":   { "maxDuration": 15 },
+    "api/dashboard.js":        { "maxDuration": 10 },
+    "api/oi-data.js":          { "maxDuration": 20 },
+    "api/oi.js":               { "maxDuration": 30 },
+    "api/live-analyze.js":     { "maxDuration": 45 },
+    "api/live-prices.js":      { "maxDuration": 30 }
   },
   "routes": [
     { "handle": "filesystem" },
-    { "src": "/dashboard",  "dest": "/api/dashboard"  },
-    { "src": "/api/(.*)",   "dest": "/api/$1"         },
-    { "src": "/(.*)",       "dest": "/api/health"     }
+    { "src": "/dashboard", "dest": "/api/dashboard" },
+    { "src": "/api/oi-strike-history", "dest": "/api/oi?action=strike-history" },
+    { "src": "/api/oi-history",        "dest": "/api/oi?action=history" },
+    { "src": "/api/oi-flow-history",   "dest": "/api/oi?action=flow" },
+    { "src": "/api/oi-snapshot-capture", "dest": "/api/oi?action=capture" },
+    { "src": "/api/oi-snapshot-status",  "dest": "/api/oi?action=status" },
+    { "src": "/api/(.*)", "dest": "/api/$1" },
+    { "src": "/(.*)",     "dest": "/api/health" }
   ]
 }
