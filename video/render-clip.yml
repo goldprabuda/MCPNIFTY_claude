@@ -1,0 +1,116 @@
+name: Render clip
+
+# ON DEMAND ONLY — no schedule. Fires from the Actions tab, or from the
+# Telegram webhook via repository_dispatch (see video/README.md).
+#
+# Rendering lives here, not on Vercel, for two reasons:
+#   1. ffmpeg does not exist in the Vercel Node runtime, and a static build
+#      blows past the bundle limit.
+#   2. This repo is one file away from the 12-function ceiling that silently
+#      broke deploys for six weeks. A renderer here adds ZERO functions.
+
+on:
+  workflow_dispatch:
+    inputs:
+      scene:
+        description: 'signal | oiflow'
+        required: true
+        default: 'signal'
+        type: choice
+        options: [signal, oiflow]
+      symbol:
+        description: 'NIFTY | BANKNIFTY | SENSEX'
+        required: true
+        default: 'NIFTY'
+      send_telegram:
+        description: 'Post the clip to Telegram when done'
+        required: false
+        default: true
+        type: boolean
+  repository_dispatch:
+    types: [render-clip]
+
+concurrency:
+  group: render-clip
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # ~5 seconds, versus ~1 minute and 300MB for a headless browser.
+      - name: Install renderer dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin ffmpeg fonts-dejavu-core
+
+      - name: Resolve inputs
+        id: cfg
+        run: |
+          SCENE="${{ github.event.inputs.scene || github.event.client_payload.scene || 'signal' }}"
+          SYMBOL="${{ github.event.inputs.symbol || github.event.client_payload.symbol || 'NIFTY' }}"
+          SEND="${{ github.event.inputs.send_telegram || github.event.client_payload.send_telegram || 'true' }}"
+          echo "scene=$SCENE"   >> "$GITHUB_OUTPUT"
+          echo "symbol=$SYMBOL" >> "$GITHUB_OUTPUT"
+          echo "send=$SEND"     >> "$GITHUB_OUTPUT"
+
+      - name: Fetch payload from the live bot
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          DASHBOARD_SECRET: ${{ secrets.DASHBOARD_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APP_URL:-}" ]; then
+            echo "::error::APP_URL secret not set"; exit 1
+          fi
+          mkdir -p video/payload
+          if [ "${{ steps.cfg.outputs.scene }}" = "signal" ]; then
+            URL="${APP_URL%/}/api/dashboard-data?symbol=${{ steps.cfg.outputs.symbol }}&fresh=1"
+          else
+            URL="${APP_URL%/}/api/oi?action=flow&symbol=${{ steps.cfg.outputs.symbol }}&key=${DASHBOARD_SECRET}"
+          fi
+          CODE=$(curl -sS -o video/payload/raw.json -w '%{http_code}' --max-time 90 \
+                 -H "X-Dashboard-Secret: ${DASHBOARD_SECRET}" "$URL")
+          echo "HTTP $CODE"
+          if [ "$CODE" != "200" ]; then
+            echo "::error::Bot returned HTTP $CODE — is the deployment live?"
+            head -c 500 video/payload/raw.json; exit 1
+          fi
+          node video/adapt.js --scene "${{ steps.cfg.outputs.scene }}" \
+                              --in video/payload/raw.json \
+                              --out video/payload/clip.json
+
+      - name: Render
+        run: |
+          node video/render.js \
+            --scene "${{ steps.cfg.outputs.scene }}" \
+            --in video/payload/clip.json \
+            --out "video/out/${{ steps.cfg.outputs.scene }}-${{ steps.cfg.outputs.symbol }}.mp4"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clip-${{ steps.cfg.outputs.scene }}-${{ steps.cfg.outputs.symbol }}
+          path: video/out/*.mp4
+          retention-days: 14
+
+      - name: Post to Telegram
+        if: steps.cfg.outputs.send == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -euo pipefail
+          FILE="video/out/${{ steps.cfg.outputs.scene }}-${{ steps.cfg.outputs.symbol }}.mp4"
+          # --form-string for the caption: it is built from API data, so it must
+          # never be interpreted as a filename or a shell token.
+          curl -sS --max-time 180 \
+            -F "chat_id=${TELEGRAM_CHAT_ID}" \
+            -F "video=@${FILE}" \
+            -F "supports_streaming=true" \
+            --form-string "caption=${{ steps.cfg.outputs.symbol }} ${{ steps.cfg.outputs.scene }} clip" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendVideo" | head -c 400

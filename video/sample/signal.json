@@ -1,0 +1,104 @@
+{
+  "symbol": "NIFTY",
+  "expiry": "2026-12-24",
+  "timeIST": "14:05",
+  "ltp": 25728.55,
+  "fired": true,
+  "direction": "LONG",
+  "scorePct": 80,
+  "threshold": 70,
+  "retest": "EMA9 retest @ 25,702.40",
+  "breakdown": {
+    "ema": {
+      "score": 2,
+      "max": 2,
+      "note": "9/21 aligned, 21/50 aligned"
+    },
+    "macd": {
+      "score": 2,
+      "max": 2,
+      "note": "histogram aligned, momentum expanding"
+    },
+    "rsi": {
+      "score": 1,
+      "max": 2,
+      "note": "58.4 mildly bullish"
+    },
+    "vwap": {
+      "score": 1,
+      "max": 1,
+      "note": "price above VWAP 25,694.10"
+    },
+    "volume": {
+      "score": 1,
+      "max": 1,
+      "note": "index feed has no volume - scored neutral"
+    },
+    "mtf": {
+      "score": 1,
+      "max": 2,
+      "note": "15m agrees, daily disagrees"
+    }
+  },
+  "trade": {
+    "entryLow": 25720.5,
+    "entryHigh": 25741.8,
+    "stopLoss": 25681.2,
+    "target1": 25832.4,
+    "target2": 25923.1,
+    "risk": 60.6,
+    "riskReward": 1.5,
+    "anchoredTo": "EMA9 @ 25702.40"
+  },
+  "leg": {
+    "strike": 25750,
+    "optionType": "CE",
+    "moneyness": "OTM",
+    "buyPrice": 112.4,
+    "bid": 111.8,
+    "ask": 112.4,
+    "iv": 11.8,
+    "lotSize": 65,
+    "lots": 1,
+    "quantity": 65,
+    "capital": 7306,
+    "t1": {
+      "premium": 168.2,
+      "pnl": 3627,
+      "pnlPct": 49.64
+    },
+    "t2": {
+      "premium": 231.6,
+      "pnl": 7748,
+      "pnlPct": 106.05
+    },
+    "sl": {
+      "premium": 79.1,
+      "pnl": -2165,
+      "pnlPct": -29.63
+    }
+  },
+  "checklist": "5 / 6 passed",
+  "gates": [
+    {
+      "name": "Score",
+      "status": "PASS"
+    },
+    {
+      "name": "Direction",
+      "status": "WARN",
+      "detail": "PCR 1.18 bullish, COI PCR 0.94 bearish - 2 of 3 OI confirmations"
+    },
+    {
+      "name": "Volatility",
+      "status": "PASS",
+      "detail": "ATM IV 11.8% is calm"
+    },
+    {
+      "name": "Liquidity",
+      "status": "PASS"
+    }
+  ],
+  "bodyRatio": 0.86,
+  "reason": "Fired at 80% on EMA9 retest"
+}
